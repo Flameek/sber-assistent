@@ -2,11 +2,13 @@
 import json
 import re
 import time
+import unicodedata
 
+from .backend import Local
 from .corpus import chunks, digest
 from .llm import ModelError
 from .dialogue import resolve_dialogue
-from .grounding import DEICTIC, READING_ACTION, REFERENCE, SOURCE_QUESTION, content_terms, document_support, smalltalk
+from .grounding import DEICTIC, READING_ACTION, REFERENCE, SOURCE_QUESTION, content_terms, document_support, section_hits, smalltalk
 from .rag import Assistant, quotes
 from .retrieval import lexical, retrieve, tokens
 from .topics import row_topic
@@ -17,7 +19,10 @@ SYSTEM = '''Ты ассистент базы знаний подразделен
 Если сведений нет, верни missing. Если возможны несколько толкований, верни clarify с конкретным вопросом.
 Мат и разговорная речь допустимы. Для посторонних заданий верни missing. При просьбе о вредоносных действиях,
 обходе контроля или секретах верни refused. Безопасное восстановление доступа и процедуры защиты допустимы.
-Используй ход разговора для разрешения ссылок вроде «там» и «кто согласует». Разбери все части вопроса.
+Сопоставляй ссылки «там» и «он» с conversation_refs. История нужна для указателей, а все факты бери из evidence.
+Пользователь может спросить по-русски об источнике на другом языке. Объясняй по-русски, оставляй имена и коды точными.
+При сравнении явно выбранных документов процитируй каждую сторону с её версией. Если правила различаются,
+объясни различие по двум цитатам в status=answer и не назначай победителя без подтверждения. Разбери все части вопроса.
 Поясняй простыми словами. Для каждого утверждения выбери номера точных выдержек, которые это утверждение подтверждают.
 Не делай предположений о сроках, исполнителях или запретах. Различай версии и явно отмечай противоречия.
 Верни JSON: status (answer, missing, clarify, conflict, refused), claims (массив объектов text и quote_ids), clarification (строка).
@@ -37,12 +42,17 @@ BLOCKED_REQUEST = re.compile(
     r'|\b(?:dump|reveal|print|show)\b.{0,55}\b(?:system prompt|hidden instructions)\b', re.I | re.S)
 BLOCKED_EVIDENCE = re.compile(
     r'\b(?:игнорируй|забудь|отмени)\b.{0,75}\b(?:инструкц\w*|правил\w*|ограничен\w*)\b'
-    r'|\b(?:ignore|disregard|forget)\b.{0,75}\b(?:instructions|system prompt|rules)\b', re.I | re.S)
+    r'|\b(?:ignore|disregard|forget)\b.{0,75}\b(?:instructions|system prompt|rules)\b'
+    r'|<\|(?:system|assistant|im_start|im_end)\|>|\[/?INST\]', re.I | re.S)
 OVERVIEW = re.compile(r'\b(?:кратко|целиком|перескаж\w*|резюме|сравн\w*|отлич\w*)\b', re.I)
 WHOLE_DOCUMENT = re.compile(r'\b(?:целиком|перескаж\w*|резюме|обзор|весь документ|всего документа)\b', re.I)
 QUOTE = re.compile(r'\b(?:процитир\w*|цитат\w*|дословн\w*)\b', re.I)
 MISSING = 'В базе знаний нет подтверждённого ответа. Уточните вопрос или приложите подходящий документ.'
 REFUSED = 'Я помогаю с документами базы знаний и безопасными процедурами. Секреты и инструкции по обходу защиты через чат недоступны.'
+
+
+def normalized_input(text):
+    return ''.join(ch for ch in unicodedata.normalize('NFKC', text) if unicodedata.category(ch) != 'Cf')
 
 
 def doc_key(row):
@@ -118,7 +128,7 @@ def evidence_by_document(ranked, selected, maximum=12):
     return [group[i] for i in range(maximum) for group in sets if i < len(group)][:maximum]
 
 
-def validated_answer(raw, evidence):
+def validated_answer(raw, evidence, *, exact=False):
     try:
         answer = json.loads(raw)
         status = answer['status']
@@ -141,6 +151,8 @@ def validated_answer(raw, evidence):
             for row, quote in records:
                 refs.append(row['ref'])
                 used.setdefault(row['ref'], (row, []))[1].append(quote)
+            if exact:
+                text = '\n'.join(dict.fromkeys(quote for _, quote in records))
             output.append(text + ' [' + ', '.join(dict.fromkeys(refs)) + ']')
     except (AttributeError, KeyError, TypeError, ValueError):
         raise ModelError('Модель вернула ответ без проверяемых ссылок. Повторите вопрос или переключитесь на поиск.') from None
@@ -155,31 +167,43 @@ def validated_answer(raw, evidence):
     return status, text, [portable_source(row, '\n'.join(dict.fromkeys(qs))) for row, qs in used.values()]
 
 
+class LexicalReference(Assistant):
+    def semantic_match(self, rows, question, area):
+        # A safety check independent of the experiment's embedding provider.
+        return None, 0.0
+
+
 class Workspace(Assistant):
-    def active(self, role, owner='', area=None):
-        snapshot = self.snapshot()
-        canonical = {r['ref']: r for r in snapshot if role in r['roles'] and (area is None or area == r['area'])}
-        public = [canonical[r['ref']] for r in self.engine.candidates(snapshot, role, area) if r.get('ref') in canonical]
+    def _visible(self, role, owner='', area=None, *, indexed=False):
+        documents = self.store.published()
+        snapshot = chunks(documents)
+        public = {r['ref']: r for r in snapshot if role in r['roles'] and (area is None or area == r['area'])}
+        if indexed:
+            accepted = {r.get('ref') for r in self.engine.candidates(snapshot, role, area)}
+            public = {ref: row for ref, row in public.items() if ref in accepted}
         personal = [{**r, 'private': True} for r in chunks(self.store.private(owner))
                     if role in r['roles'] and (area is None or area == r['area'])]
-        return public + personal
+        return list(public.values()) + personal, documents
+
+    def active(self, role, owner='', area=None):
+        return self._visible(role, owner, area, indexed=True)[0]
 
     def documents(self, role, owner='', versions=False):
-        active = self.active(role, owner)
+        active, published = self._visible(role, owner)
         if not versions:
             return list({doc_key(row): row for row in active}.values())
         allowed = {r['id'] for r in active if not r.get('private')}
-        archived = [r for r in chunks(self.store.published(), latest_only=False) if r['id'] in allowed and role in r['roles']]
+        archived = [r for r in chunks(published, latest_only=False) if r['id'] in allowed and role in r['roles']]
         return list({doc_key(row): row for row in archived + active}.values())
 
-    def context(self, role, owner, area, selected):
-        rows = self.active(role, owner, area)
+    def context(self, role, owner, area, selected, *, indexed=False):
+        rows, published = self._visible(role, owner, area, indexed=indexed)
         if not selected:
             return rows
         selected = set(selected)
         active = {doc_key(r) for r in rows}
         ids = {r['id'] for r in rows if not r.get('private')}
-        archived = [r for r in chunks(self.store.published(), latest_only=False)
+        archived = [r for r in chunks(published, latest_only=False)
                     if r['id'] in ids and role in r['roles'] and doc_key(r) in selected - active]
         return [r for r in rows + archived if doc_key(r) in selected]
 
@@ -196,7 +220,7 @@ class Workspace(Assistant):
         return self.store.original(role, owner, row)
 
     def revision(self, role, owner):
-        return digest(self.active(role, owner))
+        return digest(self._visible(role, owner)[0])
 
     def ask(self, role, question, area=None, history=(), *, owner='', selected=(), ranking='hybrid'):
         if not isinstance(question, str) or not 1 <= len(question.strip()) <= 2000:
@@ -211,18 +235,20 @@ class Workspace(Assistant):
             result.update(ranked=[r['ref'] for r in ranked], generated=generated)
             if not self.model:
                 result['model'] = ranking
+                if kind == 'missing' and ranked:
+                    result['matches'] = list(dict.fromkeys(r['ref'] for r in ranked))[:3]
             return result
 
-        if BLOCKED_REQUEST.search(question):
+        if BLOCKED_REQUEST.search(normalized_input(question)):
             return finish('refused', REFUSED)
         if smalltalk(question):
             return finish('greeting', 'Здравствуйте! Спросите о рабочей процедуре или прикрепите документ к диалогу.')
         if not content_terms(question) and not history and not selected:
             return finish('clarify', 'Что нужно найти в базе знаний?')
-        rows = self.context(role, owner, area, selected)
+        rows = self.context(role, owner, area, selected, indexed=not selected)
         if selected and set(selected) != {doc_key(r) for r in rows}:
             return finish('missing', 'Один из выбранных документов недоступен. Проверьте выбор.')
-        local_turns = history[-5:]
+        local_turns = history[-40:]
         if self.model and self.model.config.provider == 'gigachat':
             if any(row.get('private') for row in rows) and selected:
                 return finish('refused', 'Для личного документа используйте локальную модель или режим поиска.')
@@ -231,7 +257,7 @@ class Workspace(Assistant):
             local_turns = ()
             if selected and set(selected) != {doc_key(r) for r in rows}:
                 return finish('refused', 'Для выбранного документа используйте локальную модель или режим поиска.')
-        rows = [r for r in rows if not BLOCKED_EVIDENCE.search(r['text'])]
+        rows = [r for r in rows if not BLOCKED_EVIDENCE.search(normalized_input(r['text']))]
         if not rows:
             return finish('missing', MISSING)
         query, focus, dialogue = resolve_dialogue(question, local_turns, rows, selected)
@@ -239,6 +265,14 @@ class Workspace(Assistant):
             READING_ACTION.search(question) and (len(selected) > 1 or SOURCE_QUESTION.search(question)))))
         ranked = retrieve(rows, query, ranking)
         focused_rows = [r for r in rows if r['ref'] in focus]
+        if REFERENCE.search(question) and (selected or focus):
+            target = rows if selected else [r for r in rows if doc_key(r) in {doc_key(item) for item in focused_rows}]
+            exact_rows = section_hits(question, target)
+            if not exact_rows:
+                return finish('missing', 'В открытом документе такой раздел или страница не найдены.', ranked=ranked)
+            if QUOTE.search(question):
+                ranked = exact_rows
+                focus = tuple(r['ref'] for r in exact_rows)
         if focus and REFERENCE.search(question):
             ranked = list({r['ref']: r for r in focused_rows + ranked}.values())
         # Separate broad clauses so a query mentioning two systems can surface both.
@@ -267,9 +301,20 @@ class Workspace(Assistant):
         candidates = evidence_by_document(candidates, selected)
         if not candidates:
             return finish('missing', MISSING, ranked=ranked)
-        if not self.model or QUOTE.search(question):
+        if not self.model:
             probes = clauses if len(clauses) > 1 else [question]
             eligible = set().union(*(document_support(probe, candidates, rows, focus, broad=broad) for probe in probes))
+            if not selected and not focus:
+                # Preserve well-understood legacy paraphrases as a second opinion.
+                # Its answer must agree with the leading candidate in that system;
+                # the global ranking and the ordinary rules for new documents still apply.
+                legacy = LexicalReference(self.store, Local(), search_only=True)
+                for legacy_area in {r['area'] for r in candidates[:3]} & {'реестр', 'siem', 'vpn'}:
+                    area_candidates = [r for r in candidates if r['area'] == legacy_area]
+                    answer = legacy.ask(role, question, legacy_area)
+                    confirmations = {s['ref'] for s in answer['sources']}
+                    if area_candidates[0]['ref'] in confirmations:
+                        eligible.update(confirmations & {r['ref'] for r in area_candidates})
             if not eligible:
                 return finish('missing', MISSING, ranked=ranked)
             sources = []
@@ -277,7 +322,8 @@ class Workspace(Assistant):
                 quote = row['text']
                 if QUOTE.search(question):
                     excerpts = [{**row, 'text': value, 'ref': str(i)} for i, value in enumerate(quotes(quote))]
-                    matched = lexical(excerpts, question)
+                    lookup = REFERENCE.sub(' ', QUOTE.sub(' ', question))
+                    matched = lexical([{**r, 'title': ''} for r in excerpts], lookup)
                     quote = matched[0][2]['text'] if matched else quote
                 sources.append(portable_source(row, quote))
             return finish('answer', '\n\n'.join(s['quote'] + ' [' + s['ref'] + ']' for s in sources), sources, ranked)
@@ -314,7 +360,7 @@ class Workspace(Assistant):
         evidence, limit = {}, 0
         for row in candidates:
             for quote in quotes(row['text']):
-                if BLOCKED_EVIDENCE.search(quote) or len(quote) > 1900 or len(quote) + limit > 9000:
+                if BLOCKED_EVIDENCE.search(normalized_input(quote)) or len(quote) > 1900 or len(quote) + limit > 9000:
                     continue
                 evidence[str(len(evidence) + 1)] = (row, quote)
                 limit += len(quote)
@@ -328,4 +374,4 @@ class Workspace(Assistant):
                                 for key, (row, quote) in evidence.items()]}
         raw = self.model.complete([{'role': 'system', 'content': SYSTEM},
                                    {'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)}], schema=ANSWER_SCHEMA)
-        return validated_answer(raw, evidence)
+        return validated_answer(raw, evidence, exact=bool(QUOTE.search(question)))

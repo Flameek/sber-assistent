@@ -1,4 +1,4 @@
-"""For this small prototype, Elasticsearch filters one handbook area before TF-IDF ranking."""
+"""Filter published candidates before local ranking. SQLite remains authoritative."""
 import json
 import os
 from urllib.request import Request, urlopen
@@ -44,13 +44,23 @@ class Elastic:
         return idx
 
     def candidates(self, rows, role, area):
-        if role not in ROLES:return []
+        if role not in ROLES or not rows:
+            return []
         idx=self.ensure(rows)
         filters = [{"term": {"roles": role}}]
         if area is not None:
             filters.append({"term": {"area": area}})
         q = {"size": 1000, "query": {"bool": {"filter": filters}}}
-        hits=self.call("/"+idx+"/_search","POST",q)["hits"]["hits"]
+        path = "/" + idx + "/_search"
+        try:
+            result = self.call(path, "POST", q)
+        except HTTPError as error:
+            if error.code != 404:
+                raise
+            self.ready.discard(idx)
+            self.ensure(rows)
+            result = self.call(path, "POST", q)
+        hits = result["hits"]["hits"]
         return sorted([h["_source"] for h in hits],key=lambda x:x["ref"])
 
 def backend():

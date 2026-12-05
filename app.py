@@ -132,6 +132,13 @@ def show_answer(result, key):
             if not classic:
                 right.button('Обсудить документ', key=f'{key}-pick-{index}', on_click=add_document,
                              args=(doc_key(available),))
+    if alternatives := result.get('matches'):
+        with st.expander('Близкие фрагменты для самостоятельной проверки'):
+            for i, ref in enumerate(alternatives):
+                available = workspace.read(reader, username, ref)
+                if available and st.button(available['title'] + ' · ' + location(available), key=f'{key}-similar-{i}'):
+                    st.query_params['source'] = ref
+                    st.rerun()
     if result.get('explanation'):
         with st.expander('Как выбраны источники'):
             st.text(result['explanation'])

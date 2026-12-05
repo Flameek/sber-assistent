@@ -4,7 +4,7 @@ from functools import lru_cache
 import math
 import re
 
-from . import semantic
+from . import latent, semantic
 from .service import lemma
 
 STOP = frozenset('а и в во для за из к ко на о об от перед по при про с со у или я это как что где какой какая какие мне мне-то ли блин черт нахер сука блять бля хуй пиздец'.split())
@@ -77,12 +77,17 @@ def retrieve(rows, query, mode='hybrid'):
         scores[ref] = 1 / (12 + i)
         rerank[ref] = boost
         found[ref] = row
-    if rows and mode == 'hybrid' and semantic.enabled():
-        pairs = sorted(zip(semantic.similarities(rows, query), rows), key=lambda x: (-x[0], x[1]['ref']))
-        for i, (similarity, row) in enumerate(pairs[:25], 1):
-            if similarity < semantic.THRESHOLD:
-                break
-            ref = row['ref']
-            scores[ref] = scores.get(ref, 0) + 1 / (12 + i)
-            found[ref] = row
+    if rows and mode in ('lsa', 'hybrid-lsa', 'dense', 'hybrid'):
+        use_latent = mode in ('lsa', 'hybrid-lsa')
+        if use_latent or semantic.enabled():
+            embeddings = latent if use_latent else semantic
+            minimum = 0.30 if use_latent else semantic.THRESHOLD
+            pairs = sorted(zip(embeddings.similarities(rows, query), rows), key=lambda x: (-x[0], x[1]['ref']))
+            stable = [(sim, row) for sim, row in pairs[:25] if sim >= minimum]
+            if mode in ('lsa', 'dense'):
+                return [row for _, row in stable]
+            for i, (_, row) in enumerate(stable, 1):
+                ref = row['ref']
+                scores[ref] = scores.get(ref, 0) + 1 / (12 + i)
+                found[ref] = row
     return [found[ref] for ref in sorted(scores, key=lambda ref: (-scores[ref] * rerank.get(ref, 1), ref))]

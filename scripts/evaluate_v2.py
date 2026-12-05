@@ -83,14 +83,18 @@ def summary(rows):
 def main():
     load_dotenv(ROOT / '.env', override=False)
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument('--variant', required=True, choices=('baseline', 'bm25', 'rerank', 'hybrid'))
+    cli.add_argument('--variant', required=True, choices=('baseline', 'bm25', 'rerank', 'lsa', 'hybrid-lsa', 'dense', 'hybrid'))
     cli.add_argument('--model', help='Use real generation with this tag, or omit to measure only search.')
     cli.add_argument('--corpus', choices=('original', 'extended'), help='Run both variants on identical corpora.')
-    cli.add_argument('--group', choices=('legacy', 'new', 'all'), default='all')
+    cli.add_argument('--group', choices=('legacy', 'new', 'all', 'tuning'), default='all')
     cli.add_argument('--out', required=True, type=Path)
     cli.add_argument('--limit', type=int, help='Run a smoke subset; metrics are for this subset only.')
     args = cli.parse_args()
-    selected_cases = [c for c in cases() if args.group == 'all' or c['group'] == args.group][:args.limit]
+    if args.group == 'tuning':
+        tuning = json.loads((ROOT / 'data/tuning-questions.json').read_text(encoding='utf-8'))
+        selected_cases = [{**c, 'type': 'tuning', 'group': 'legacy'} for c in tuning][:args.limit]
+    else:
+        selected_cases = [c for c in cases() if args.group == 'all' or c['group'] == args.group][:args.limit]
     client = ModelClient(replace(ModelConfig.from_env(), model=args.model)) if args.model else None
     corpus = args.corpus or ('original' if args.variant == 'baseline' else 'extended')
     began = time.perf_counter()

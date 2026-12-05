@@ -42,4 +42,9 @@ def resolve_dialogue(question, history, available, selected):
         if exact:
             current = exact
     query = '\n'.join(filter(None, (question, anchor)))
-    return query, tuple(r['ref'] for r in current), list(reversed(compatible[:5]))
+    history_excerpt = compatible[:5]
+    if anchor and all(turn['question'] != anchor for turn in history_excerpt):
+        record = next((turn for turn in compatible if turn['question'] == anchor), None)
+        if record:
+            history_excerpt.append(record)
+    return query, tuple(r['ref'] for r in current), list(reversed(history_excerpt))

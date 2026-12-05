@@ -11,7 +11,7 @@ if __name__ == '__main__':
     parser.add_argument('--port', type=int, default=8501)
     args = parser.parse_args()
     root = Path(__file__).resolve().parent
-    env = dict(os.environ, KB_BACKEND='local')
+    env = os.environ.copy()
     if args.demo:
         env['KB_DEMO_MODE'] = 'true'
     raise SystemExit(subprocess.call([
