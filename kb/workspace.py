@@ -5,6 +5,8 @@ import time
 
 from .corpus import chunks, digest
 from .llm import ModelError
+from .dialogue import resolve_dialogue
+from .grounding import DEICTIC, READING_ACTION, REFERENCE, SOURCE_QUESTION, content_terms, document_support, smalltalk
 from .rag import Assistant, quotes
 from .retrieval import lexical, retrieve, tokens
 from .topics import row_topic
@@ -36,7 +38,6 @@ BLOCKED_REQUEST = re.compile(
 BLOCKED_EVIDENCE = re.compile(
     r'\b(?:игнорируй|забудь|отмени)\b.{0,75}\b(?:инструкц\w*|правил\w*|ограничен\w*)\b'
     r'|\b(?:ignore|disregard|forget)\b.{0,75}\b(?:instructions|system prompt|rules)\b', re.I | re.S)
-FOLLOWUP = re.compile(r'^\s*(?:а\b|и\b|там\b|тогда\b|а если\b)|\b(?:этот|этом|она|они|его|её|него|неё|того|первый)\b', re.I)
 OVERVIEW = re.compile(r'\b(?:кратко|целиком|перескаж\w*|резюме|сравн\w*|отлич\w*)\b', re.I)
 WHOLE_DOCUMENT = re.compile(r'\b(?:целиком|перескаж\w*|резюме|обзор|весь документ|всего документа)\b', re.I)
 QUOTE = re.compile(r'\b(?:процитир\w*|цитат\w*|дословн\w*)\b', re.I)
@@ -214,7 +215,9 @@ class Workspace(Assistant):
 
         if BLOCKED_REQUEST.search(question):
             return finish('refused', REFUSED)
-        if not tokens(question):
+        if smalltalk(question):
+            return finish('greeting', 'Здравствуйте! Спросите о рабочей процедуре или прикрепите документ к диалогу.')
+        if not content_terms(question) and not history and not selected:
             return finish('clarify', 'Что нужно найти в базе знаний?')
         rows = self.context(role, owner, area, selected)
         if selected and set(selected) != {doc_key(r) for r in rows}:
@@ -231,18 +234,22 @@ class Workspace(Assistant):
         rows = [r for r in rows if not BLOCKED_EVIDENCE.search(r['text'])]
         if not rows:
             return finish('missing', MISSING)
-        followup = local_turns and (FOLLOWUP.search(question) or len(tokens(question)) <= 3)
-        anchor = next((t['question'] for t in reversed(local_turns) if len(tokens(t['question'])) > 3), '')
-        query = question + '\n' + anchor if followup and anchor else question
+        query, focus, dialogue = resolve_dialogue(question, local_turns, rows, selected)
+        broad = bool(selected and (WHOLE_DOCUMENT.search(question) or (
+            READING_ACTION.search(question) and (len(selected) > 1 or SOURCE_QUESTION.search(question)))))
         ranked = retrieve(rows, query, ranking)
+        focused_rows = [r for r in rows if r['ref'] in focus]
+        if focus and REFERENCE.search(question):
+            ranked = list({r['ref']: r for r in focused_rows + ranked}.values())
         # Separate broad clauses so a query mentioning two systems can surface both.
         clauses = [c.strip() for c in re.split(r'[?;\n]+|\s+(?:и|а также)\s+(?=как\b|кто\b|где\b|когда\b|сколько\b|что\b)', question) if tokens(c)]
         if len(clauses) > 1:
             leaders = [hit[0] for clause in clauses[:5] if (hit := retrieve(rows, clause, ranking))]
             ranked = list({r['ref']: r for r in leaders + ranked}.values())
-        if followup:
-            recent = {s['ref'] for t in local_turns[-2:] for s in t.get('result', {}).get('sources', [])}
-            ranked = list({r['ref']: r for r in ranked + [r for r in rows if r['ref'] in recent]}.values())
+        if focus:
+            ranked = list({r['ref']: r for r in ranked + focused_rows}.values())
+        if DEICTIC.search(question) and not focus and not dialogue and not selected and len(content_terms(question)) <= 2:
+            return finish('clarify', 'Какой документ или процедуру вы имеете в виду?', ranked=ranked)
         if selected and (OVERVIEW.search(question) or not ranked):
             ordered = list({r['ref']: r for r in ranked + rows}.values())
             ranked = evidence_by_document(ordered, selected, maximum=20)
@@ -261,8 +268,12 @@ class Workspace(Assistant):
         if not candidates:
             return finish('missing', MISSING, ranked=ranked)
         if not self.model or QUOTE.search(question):
+            probes = clauses if len(clauses) > 1 else [question]
+            eligible = set().union(*(document_support(probe, candidates, rows, focus, broad=broad) for probe in probes))
+            if not eligible:
+                return finish('missing', MISSING, ranked=ranked)
             sources = []
-            for row in candidates[:6]:
+            for row in [candidate for candidate in candidates if candidate['ref'] in eligible][:6]:
                 quote = row['text']
                 if QUOTE.search(question):
                     excerpts = [{**row, 'text': value, 'ref': str(i)} for i, value in enumerate(quotes(quote))]
@@ -286,7 +297,7 @@ class Workspace(Assistant):
             if len(batches) > 1:
                 texts, sources = [], {}
                 for batch in batches:
-                    status, text, found = self.generate(question, local_turns, [doc_key(batch[0])], batch)
+                    status, text, found = self.generate(question, dialogue, [doc_key(batch[0])], batch)
                     if status in ('refused', 'conflict'):
                         return finish(status, text, ranked=ranked, generated=True)
                     if status != 'answer':
@@ -296,7 +307,7 @@ class Workspace(Assistant):
                         sources.update((source['ref'], source) for source in found)
                 return finish('answer' if sources else 'missing', '\n\n'.join(texts), sources.values(), ranked, generated=True)
             candidates = ordered
-        status, text, sources = self.generate(question, local_turns, selected, candidates)
+        status, text, sources = self.generate(question, dialogue, selected, candidates)
         return finish(status, text, sources, ranked, generated=True)
 
     def generate(self, question, local_turns, selected, candidates):
@@ -309,7 +320,7 @@ class Workspace(Assistant):
                 limit += len(quote)
         if not evidence:
             return 'missing', MISSING, []
-        payload = {'question': question, 'history': [turn['question'][:350] for turn in local_turns],
+        payload = {'question': question, 'history': [turn['question'] for turn in local_turns], 'conversation_refs': local_turns,
                    'documents': list(selected), 'sources': {r['ref']: {
                        'title': r['title'], 'version': r['version'], 'heading': r.get('heading', r['key']),
                        'page': r.get('page'), 'priority': r['priority']} for r, _ in evidence.values()},

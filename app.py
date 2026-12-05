@@ -194,7 +194,7 @@ with tabs[0]:
                             reader, question, area, messages, owner=username, selected=selected)
                 if workspace.revision(reader, username) != revision:
                     st.rerun()
-                thread = {'messages': [*messages, {'question': question, 'result': result}][-40:], 'selected': selected}
+                thread = {'messages': [*messages, {'question': question, 'result': result, 'selected': list(selected)}][-40:], 'selected': selected}
                 if demo:
                     threads[thread_id] = thread
                 else:

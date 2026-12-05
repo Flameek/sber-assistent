@@ -1,0 +1,67 @@
+name: Приёмка ml-v2
+on:
+  push:
+    branches: [ml-v2]
+    paths:
+      - '.github/workflows/ml-v2-defense.yml'
+      - 'scripts/defense_check.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  integrated:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: docker compose up --build --wait --wait-timeout 240
+      - run: curl --retry 10 --retry-all-errors --retry-delay 2 -fsS http://127.0.0.1:8501/_stcore/health
+      - run: docker compose exec -T -e KB_TEST_ES=1 app python -m unittest discover -s tests -v
+      - run: docker compose exec -T app python -m kb.evaluate --backend elastic --split regression
+      - if: failure()
+        run: docker compose logs --tail 120
+      - if: always()
+        run: docker compose down --volumes
+  cpu-models:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {model: 'qwen2.5:1.5b', id: qwen15}
+          - {model: 'qwen2.5:3b', id: qwen3}
+          - {model: 'qwen2.5:7b-instruct-q4_K_M', id: qwen7}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - name: Запуск Ollama на CPU
+        run: >-
+          docker run -d --name acceptance-ollama -p 127.0.0.1:11434:11434
+          -e OLLAMA_CONTEXT_LENGTH=8192 -e OLLAMA_NUM_PARALLEL=1
+          -e OLLAMA_MAX_LOADED_MODELS=1 ollama/ollama:0.13.5
+      - name: Загрузка публичных весов
+        env:
+          MODEL_TAG: ${{ matrix.model }}
+        run: |
+          curl --retry 20 --retry-all-errors -fsS http://127.0.0.1:11434/api/tags
+          docker exec acceptance-ollama ollama pull "$MODEL_TAG"
+      - name: Многошаговая приёмка с реальной моделью
+        env:
+          MODEL_TAG: ${{ matrix.model }}
+          LLM_TIMEOUT: '180'
+        run: python scripts/defense_check.py --model "$MODEL_TAG" --out acceptance.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: acceptance-${{ matrix.id }}
+          path: acceptance.json
+          if-no-files-found: warn
