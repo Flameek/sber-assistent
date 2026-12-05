@@ -6,12 +6,12 @@ from unittest.mock import patch
 
 from streamlit.testing.v1 import AppTest
 from kb.corpus import ROOT
-from tests.test_rag import FakeModel
+from tests.test_workspace import EvidenceModel
 
 
 class AppTests(unittest.TestCase):
     def test_question_source_and_role_switch_clear_history(self):
-        fake = FakeModel()
+        fake = EvidenceModel()
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, KB_BACKEND='local', KB_DEMO_MODE='true', KB_DB=str(Path(tmp)/'db')):
             with patch('kb.llm.ModelClient.complete', side_effect=fake.complete):
                 app = AppTest.from_file(str(ROOT/'app.py')).run()
@@ -20,6 +20,8 @@ class AppTests(unittest.TestCase):
                 app.chat_input[0].set_value('Как классифицировать инцидент по влиянию?').run()
                 self.assertFalse(app.exception)
                 self.assertTrue(any('УЧ-ИБ-7' in t.value or 'Категория' in t.value for t in app.text))
+                next(b for b in app.button if b.label == 'Обсудить документ').click().run()
+                self.assertIn('triage@1', app.multiselect[0].value)
                 next(b for b in app.button if b.label == 'Открыть раздел инструкции').click().run()
                 self.assertIn('triage@1#classify', app.query_params['source'])
                 app.sidebar.selectbox[0].select('support').run()

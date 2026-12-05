@@ -1,5 +1,7 @@
 """Streamlit UI for a model-backed, access-scoped internal knowledge assistant."""
+import importlib.util
 import json
+from uuid import uuid4
 import os
 from pathlib import Path
 
@@ -11,14 +13,16 @@ from kb.corpus import ROLES, chunks
 from kb.importer import import_document
 from kb.llm import ModelClient, ModelConfig, ModelError
 from kb.rag import Assistant
+from kb.workspace import Workspace, doc_key
 from kb.store import Store
 from kb.users import Users
 
 load_dotenv(Path(__file__).with_name('.env'), override=False)
-st.set_page_config(page_title='Ассистент ИБ', page_icon='📘', layout='wide')
+st.set_page_config(page_title='Ассистент ИБ', layout='wide')
+st.html('<style>[data-testid=stText] { white-space: pre-wrap; overflow-wrap: anywhere; }</style>')
 PROFILES = ROLES  # тимлид — старшая роль в общем списке
 AREAS = {'реестр': 'Реестр инцидентов', 'siem': 'Учебная SIEM', 'vpn': 'Учебный VPN'}
-store = Store()
+store = Store(extended=True)
 users = Users(store.path)
 demo = os.getenv('KB_DEMO_MODE', 'false').lower() == 'true'
 
@@ -58,11 +62,11 @@ areas = sorted({r['area'] for r in all_rows if reader in r['roles']}, key=lambda
 if not areas:
     st.info('Для вашего профиля нет опубликованных инструкций.')
     st.stop()
-area = st.sidebar.selectbox('Система', areas, format_func=lambda value: AREAS.get(value, value))
-if st.session_state.get('active_area') not in (None, area):
-    st.query_params.pop('source', None)
+mode = st.sidebar.radio('Режим ответа', ['ИИ-ответ', 'Поиск по инструкциям', 'Классический поиск (ТЗ)'])
+classic = mode == 'Классический поиск (ТЗ)'
+area = st.sidebar.selectbox('Система', ([None] if not classic else []) + areas,
+                            format_func=lambda value: AREAS.get(value, value) if value else 'Вся база знаний')
 st.session_state['active_area'] = area
-mode = st.sidebar.radio('Режим ответа', ['ИИ-ответ', 'Поиск по инструкциям'])
 
 @st.cache_resource
 def engine():
@@ -72,113 +76,174 @@ def engine():
 def model_client(config):
     return ModelClient(config)
 
-try:
-    config = ModelConfig.from_env()
-    assistant = Assistant(store, engine(), model_client(config) if mode == 'ИИ-ответ' else None,
-                          search_only=mode != 'ИИ-ответ')
-except ModelError as error:
-    st.error(str(error))
-    st.stop()
-
-scope = (username, profile, mode, *assistant.scope_key(reader, area))
-if st.session_state.get('scope') != scope:
-    st.session_state['scope'] = scope
-    st.session_state['messages'] = []
-    st.session_state.pop('draft', None)
-if st.sidebar.button('Новый диалог'):
-    st.session_state['messages'] = []
-    st.query_params.clear()
+config = ModelConfig.from_env()
+workspace = Workspace(store, engine(), search_only=True)
+revision = workspace.revision(reader, username)
+scope = json.dumps([profile, mode, area, revision, config.provider, config.model], ensure_ascii=False)
+if st.session_state.get('scope') != (username, scope):
+    st.session_state['scope'] = (username, scope)
+    for key in ('thread', 'active_docs', 'upload'):
+        st.session_state.pop(key, None)
+if pending_doc := st.session_state.pop('open_after_upload', None):
+    st.session_state['active_docs'] = [pending_doc]
+threads = dict(store.conversations(username, scope)) if not demo else st.session_state.setdefault('demo_history', {}).setdefault((username, scope), {})
+if st.sidebar.button('Новый диалог', use_container_width=True):
+    st.session_state.pop('thread', None)
+    st.session_state.pop('active_docs', None)
+    st.query_params.pop('source', None)
     st.rerun()
-st.sidebar.divider()
-st.sidebar.caption('Поиск без вызова модели' if mode != 'ИИ-ответ' else
-                   'Внешняя модель: разрешена' if config.provider == 'gigachat' else 'Обработка запросов в локальном контуре')
+for thread_id, thread in list(threads.items())[:25]:
+    if st.sidebar.button(thread['messages'][0]['question'][:44], key=f'thread-{thread_id}', use_container_width=True):
+        st.session_state['thread'] = thread_id
+        st.session_state['active_docs'] = thread['selected']
+        st.rerun()
+thread_id = st.session_state.setdefault('thread', uuid4().hex)
+messages = threads.get(thread_id, {}).get('messages', [])
+st.sidebar.caption('Локальный поиск' if mode != 'ИИ-ответ' else
+                   'GigaChat · только общие учебные источники' if config.provider == 'gigachat' else 'Локальная модель')
 st.title('Ассистент базы знаний ИБ')
-st.caption('Учебный банк · ответы по утверждённым инструкциям · ' + AREAS.get(area, area))
+
+
+def location(row):
+    items = [f"Версия {row['version']}", row.get('heading') or row['key']]
+    if row.get('page'):
+        items.append(f"стр. {row['page']}")
+    return ' · '.join(items)
+
+
+def add_document(key):
+    active = st.session_state.get('active_docs', [])
+    if len(active) < 4 and key not in active:
+        st.session_state['active_docs'] = [*active, key]
+
 
 def show_answer(result, key):
-    if result['kind'] == 'partial':
-        st.warning('Ответ найден на часть вопроса. Для остальных действий нужно уточнение или обращение к ответственному.')
-    elif result['kind'] in ('conflict', 'clarify'):
-        st.info('Нужна проверка или уточнение.')
     st.text(result['text'])
     for index, source in enumerate(result['sources']):
-        try:
-            available = assistant.source(reader, area, source['ref'])
-        except (OSError, RuntimeError, ValueError):
-            st.warning('Источник сейчас недоступен: проверьте поисковый сервис.')
-            continue
+        available = workspace.read(reader, username, source['ref'])
         if available is None:
             continue
-        with st.expander(source['title'] + ' · ' + source['ref']):
-            st.caption(f"Версия {source['version']} · приоритет {source['priority']}")
-            st.text(source.get('quote', source['text']))
-            if st.button('Открыть раздел инструкции', key=f'{key}-src-{index}'):
+        with st.expander(available['title'] + ' · ' + location(available)):
+            st.text(source.get('quote', available['text']))
+            left, right = st.columns(2)
+            if left.button('Открыть раздел инструкции', key=f'{key}-src-{index}'):
                 st.query_params['source'] = source['ref']
+                st.rerun()
+            if not classic:
+                right.button('Обсудить документ', key=f'{key}-pick-{index}', on_click=add_document,
+                             args=(doc_key(available),))
     if result.get('explanation'):
-        with st.expander('Почему выбран этот ответ'):
+        with st.expander('Как выбраны источники'):
             st.text(result['explanation'])
-    if result.get('generated'):
-        st.caption(f"Модель: {result['model']} · {result['elapsed_ms']/1000:.1f} с")
+    st.caption(f"{result['model']} · {result['elapsed_ms']/1000:.2f} с")
 
 names = ['Помощник', 'Документы'] + (['Согласование'] if profile == 'lead' else [])
 tabs = st.tabs(names)
 with tabs[0]:
-    if not st.session_state['messages']:
-        st.write('Задайте вопрос о выбранной системе. Если инструкции недостаточно, ассистент сообщит об этом.')
-        examples = {'реестр': ['Как получить доступ к реестру?', 'Как зарегистрировать инцидент и проверить статус заявки?'],
-                    'siem': ['Как войти в учебную SIEM?', 'Как разобрать событие?'],
-                    'vpn': ['Как подключиться к учебному VPN?', 'Что делать при ошибке сертификата?']}
-        for example in examples.get(area, []):
-            st.caption('Например: ' + example)
-    for number, item in enumerate(st.session_state['messages']):
+    options = {doc_key(row): row for row in workspace.documents(reader, username, versions=True)
+               if area is None or row['area'] == area}
+    active = [key for key in st.session_state.get('active_docs', []) if key in options]
+    if active != st.session_state.get('active_docs', []):
+        st.session_state['active_docs'] = active
+    selected = st.multiselect('Документы в диалоге', options, key='active_docs', max_selections=4,
+                              format_func=lambda key: f"{options[key]['title']} · v{options[key]['version']}",
+                              placeholder='Вся база знаний' if area is None else AREAS.get(area, area)) if not classic else []
+    ref = st.query_params.get('source')
+    if ref:
+        row = workspace.read(reader, username, ref)
+        with st.expander('Открытый источник', expanded=True):
+            if row:
+                st.subheader(row['title'])
+                st.caption(location(row) + ' · ' + row['contact'])
+                st.text(row['text'])
+                original = workspace.original(reader, username, ref)
+                if original:
+                    name, content = original
+                    st.download_button('Скачать оригинал', content, file_name=name, mime='application/octet-stream')
+                    if (name.lower().endswith('.pdf') and importlib.util.find_spec('streamlit_pdf')
+                            and st.checkbox('Показать PDF', key='pdf-' + ref)):
+                        st.pdf(content, height=650, key='preview-' + ref)
+                else:
+                    document = workspace.context(reader, username, None, [doc_key(row)])
+                    st.download_button('Скачать текст документа', '\n\n'.join(r['text'] for r in document),
+                                       file_name=doc_key(row) + '.txt', mime='text/plain')
+                st.selectbox('Разделы документа', [r['ref'] for r in workspace.context(reader, username, None, [doc_key(row)])],
+                             key='navigator-' + ref, index=None, on_change=lambda: st.query_params.update(
+                                 source=st.session_state.get('navigator-' + ref) or ref))
+            else:
+                st.info('Раздел недоступен.')
+    if not messages:
+        st.markdown('Спросите о рабочей процедуре, приложите учебный файл или выберите документы для сравнения.')
+    for number, item in enumerate(messages):
         with st.chat_message('user'):
             st.text(item['question'])
         with st.chat_message('assistant'):
             show_answer(item['result'], f'history-{number}')
-    question = st.chat_input('Вопрос по инструкциям', max_chars=2000)
+    question = st.chat_input('Вопрос по базе знаний', max_chars=2000)
     if question:
         with st.chat_message('user'):
             st.text(question)
         with st.chat_message('assistant'):
             try:
-                with st.spinner('Ищу инструкции и готовлю ответ…'):
-                    result = assistant.ask(reader, question, area, st.session_state['messages'][-6:])
-                st.session_state['messages'].append({'question': question, 'result': result})
-                st.session_state['messages'] = st.session_state['messages'][-20:]
+                model = model_client(config) if mode == 'ИИ-ответ' else None
+                with st.spinner('Ищу источники…'):
+                    if classic:
+                        result = Assistant(store, engine(), search_only=True).ask(reader, question, area, messages)
+                    else:
+                        result = Workspace(store, engine(), model, search_only=model is None).ask(
+                            reader, question, area, messages, owner=username, selected=selected)
+                if workspace.revision(reader, username) != revision:
+                    st.rerun()
+                thread = {'messages': [*messages, {'question': question, 'result': result}][-40:], 'selected': selected}
+                if demo:
+                    threads[thread_id] = thread
+                else:
+                    store.save_conversation(username, scope, thread_id, thread)
                 st.rerun()
             except ModelError as error:
                 st.error(str(error))
-                st.info('Для локального режима запустите Ollama и загрузите модель из инструкции README. Автоматической подмены ответа модели нет.')
+            except ImportError:
+                st.error('Смысловая модель недоступна. Установите requirements-ml.txt или задайте KB_SEMANTIC=0.')
             except (OSError, RuntimeError, ValueError):
                 st.error('Не удалось обработать вопрос. Проверьте поисковый сервис и настройки.')
 
-ref = st.query_params.get('source')
-if ref:
-    try:
-        row = assistant.source(reader, area, ref)
-        with st.expander('Открытый источник', expanded=True):
-            if row:
-                st.subheader(row['title'])
-                st.caption(f"{row['ref']} · версия {row['version']} · ответственный: {row['contact']}")
-                st.text(row['text'])
-            else:
-                st.info('Раздел недоступен.')
-    except (OSError, RuntimeError, ValueError):
-        st.error('Поисковый сервис недоступен.')
-
 with tabs[1]:
-    st.subheader('Доступные инструкции')
-    visible = [r for r in all_rows if reader in r['roles'] and r['area'] == area]
-    records = {(r['id'], r['version']): r for r in visible}
-    st.dataframe([{'Документ': r['title'], 'Версия': r['version'], 'Приоритет': r['priority'],
-                   'Ответственный': r['contact']} for r in records.values()], hide_index=True, width='stretch')
+    st.subheader('Библиотека')
+    keyword = st.text_input('Найти по названию или идентификатору').strip().casefold()
+    include_old = st.checkbox('Показать архивные версии')
+    visible = [r for r in workspace.documents(reader, username, versions=include_old)
+               if keyword in (r['title'] + ' ' + r['id']).casefold()]
+    for row in visible[:100]:
+        label, actions = st.columns([3, 1], vertical_alignment='center')
+        label.write(row['title'])
+        label.caption(f"{row['area']} · v{row['version']}" + (' · Личный' if row.get('private') else ''))
+        if actions.button('Открыть', key='library-' + doc_key(row)):
+            st.query_params['source'] = row['ref']
+            st.rerun()
+        if row.get('private') and actions.button('Удалить личный файл', key='delete-' + row['id']):
+            store.delete_private(username, row['id'])
+            st.rerun()
+    st.subheader('Загрузить для себя')
+    personal_file = st.file_uploader('Личный файл доступен только вам', type=['pdf', 'docx', 'txt', 'md', 'json'], key='personal')
+    if st.button('Загрузить и обсудить', disabled=personal_file is None or demo):
+        try:
+            content = personal_file.getvalue()
+            metadata = {'id': 'personal', 'rule': 'personal', 'version': 1, 'priority': 50,
+                        'title': Path(personal_file.name).stem[:180], 'contact': 'Автор загрузки',
+                        'roles': [reader], 'area': area or 'личные'}
+            doc = import_document(personal_file.name, content, metadata)
+            identifier = store.upload_private(username, reader, {**doc, 'rule': uuid4().hex}, personal_file.name, content)
+            st.session_state['open_after_upload'] = identifier + '@1'
+            st.rerun()
+        except (ValueError, PermissionError) as error:
+            st.error(str(error))
     st.subheader('Предложить инструкцию')
     st.caption('PDF, DOCX, TXT, MD или JSON. Публикация происходит после проверки тимлидом.')
     upload = st.file_uploader('Файл инструкции', type=['pdf', 'docx', 'txt', 'md', 'json'], key='upload-' + username)
     with st.form('proposal'):
         title = st.text_input('Название', max_chars=180)
         ident = st.text_input('Идентификатор документа', 'new-instruction', max_chars=48)
-        doc_area = st.text_input('Система (идентификатор)', area, max_chars=64)
+        doc_area = st.text_input('Система (идентификатор)', area or 'реестр', max_chars=64)
         contact = st.text_input('Ответственный', 'Служба сопровождения учебной системы', max_chars=180)
         left, right = st.columns(2)
         version = left.number_input('Версия', min_value=1, max_value=100000, value=1)
@@ -193,7 +258,7 @@ with tabs[1]:
             metadata = {'id': ident, 'rule': topic, 'topic': topic, 'version': int(version), 'priority': int(priority),
                         'title': title, 'contact': contact, 'roles': roles, 'area': doc_area}
             document = import_document(upload.name, upload.getvalue(), metadata)
-            n = store.propose(document, profile, author=username)
+            n = store.propose(document, profile, author=username, original=(Path(upload.name).name, upload.getvalue()))
             st.success(f'Предложение №{n} передано тимлиду. До утверждения ответы не меняются.')
         except (ValueError, TypeError, UnicodeError) as error:
             st.error(str(error))

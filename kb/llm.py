@@ -8,7 +8,7 @@ import threading
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlparse
-from urllib.request import Request, build_opener, HTTPRedirectHandler, HTTPSHandler
+from urllib.request import Request, build_opener, HTTPRedirectHandler, HTTPSHandler, ProxyHandler
 from uuid import uuid4
 
 
@@ -71,7 +71,10 @@ class ModelClient:
         payload = urlencode(body).encode() if form else json.dumps(body, ensure_ascii=False).encode()
         ca = os.getenv('GIGACHAT_CA_BUNDLE') if self.config.provider == 'gigachat' else None
         context = ssl.create_default_context(cafile=ca)
-        opener = build_opener(NoRedirect(), HTTPSHandler(context=context))
+        handlers = [NoRedirect(), HTTPSHandler(context=context)]
+        if self.config.provider == 'local':
+            handlers.append(ProxyHandler({}))
+        opener = build_opener(*handlers)
         try:
             with opener.open(Request(url, payload, headers, method='POST'), timeout=self.config.timeout) as response:
                 raw = response.read(1_000_001)

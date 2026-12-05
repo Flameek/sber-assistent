@@ -4,7 +4,9 @@ headless = true
 [browser]
 gatherUsageStats = false
 [theme]
-primaryColor = '#138B51'
-backgroundColor = '#FFFFFF'
-secondaryBackgroundColor = '#F1F5F3'
-textColor = '#172C22'
+base = 'light'
+primaryColor = '#1D6556'
+backgroundColor = '#FBFCFA'
+secondaryBackgroundColor = '#ECF2ED'
+textColor = '#233329'
+font = 'sans serif'

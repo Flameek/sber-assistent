@@ -7,7 +7,7 @@ from .corpus import ROLES, digest
 
 class Local:
     def candidates(self, rows, role, area):
-        return [r for r in rows if role in ROLES and role in r['roles'] and r['area']==area]
+        return [r for r in rows if role in ROLES and role in r['roles'] and (area is None or r['area']==area)]
 
 class Elastic:
     def __init__(self, url=None):
@@ -46,7 +46,10 @@ class Elastic:
     def candidates(self, rows, role, area):
         if role not in ROLES:return []
         idx=self.ensure(rows)
-        q={"size":1000,"query":{"bool":{"filter":[{"term":{"roles":role}},{"term":{"area":area}}]}}}
+        filters = [{"term": {"roles": role}}]
+        if area is not None:
+            filters.append({"term": {"area": area}})
+        q = {"size": 1000, "query": {"bool": {"filter": filters}}}
         hits=self.call("/"+idx+"/_search","POST",q)["hits"]["hits"]
         return sorted([h["_source"] for h in hits],key=lambda x:x["ref"])
 

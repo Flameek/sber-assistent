@@ -27,17 +27,17 @@ def with_seniors(roles):
 def seed():
     return json.loads((ROOT / "data/documents.json").read_text(encoding="utf-8"))
 
-def chunks(documents):
+def chunks(documents, *, latest_only=True):
     latest = {}
     for d in documents:
         if d["id"] not in latest or d["version"] > latest[d["id"]]["version"]:
             latest[d["id"]] = d
     result = []
-    for d in latest.values():
+    for d in (latest.values() if latest_only else documents):
         for s in d["sections"]:
             ref = f"{d['id']}@{d['version']}#{s['key']}"
             result.append({**{k:v for k,v in d.items() if k!="sections"},
-                           **{k:v for k,v in s.items() if k in ("key","text","topic","facts")}, "ref": ref,
+                           **{k:v for k,v in s.items() if k in ("key","text","topic","facts","page","heading")}, "ref": ref,
                            "roles": with_seniors(d["roles"])})
     return sorted(result, key=lambda x:x["ref"])
 

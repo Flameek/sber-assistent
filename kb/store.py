@@ -6,8 +6,9 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+from uuid import uuid4
 
-from .corpus import ROLES, chunks, seed
+from .corpus import ROOT, ROLES, chunks, seed, with_seniors
 from .topics import TOPICS
 
 
@@ -44,14 +45,22 @@ def validate(doc):
     for section in sections:
         if not isinstance(section, dict):
             raise ValueError('Раздел должен быть объектом')
-        if set(section) - {'key', 'text', 'topic', 'facts'}:
-            raise ValueError('Раздел может содержать только key, text, topic, facts; права задаются на уровне документа')
+        if set(section) - {'key', 'text', 'topic', 'facts', 'page', 'heading'}:
+            raise ValueError('Недопустимые поля раздела. Права задаются на уровне документа')
         if not word(section.get('key')) or section['key'] in seen:
             raise ValueError('Проверьте ключ раздела')
         if not isinstance(section.get('text'), str) or not 1 <= len(section['text'].strip()) <= 5000:
             raise ValueError('Проверьте текст раздела')
         seen.add(section['key'])
         item = {'key': section['key'], 'text': section['text']}
+        if 'page' in section:
+            if type(section['page']) is not int or not 1 <= section['page'] <= 100:
+                raise ValueError('Некорректный номер страницы')
+            item['page'] = section['page']
+        if 'heading' in section:
+            if not isinstance(section['heading'], str) or not 1 <= len(section['heading']) <= 180:
+                raise ValueError('Некорректный заголовок раздела')
+            item['heading'] = section['heading']
         if 'topic' in section:
             if not word(section['topic']):
                 raise ValueError('Некорректный идентификатор темы раздела')
@@ -71,12 +80,16 @@ def validate(doc):
 
 
 class Store:
-    def __init__(self, path=None):
+    def __init__(self, path=None, *, extended=False):
         self.path = Path(path or os.getenv('KB_DB', '.local/handbook.sqlite'))
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.db() as db:
             db.execute('CREATE TABLE IF NOT EXISTS docs (id TEXT, v INTEGER, body TEXT NOT NULL, PRIMARY KEY(id,v))')
             db.execute('CREATE TABLE IF NOT EXISTS proposals (n INTEGER PRIMARY KEY, body TEXT NOT NULL, state TEXT NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS originals (id TEXT, v INTEGER, name TEXT, data BLOB, PRIMARY KEY(id,v))')
+            db.execute('CREATE TABLE IF NOT EXISTS proposed_files (n INTEGER PRIMARY KEY, name TEXT, data BLOB)')
+            db.execute('CREATE TABLE IF NOT EXISTS private_docs (id TEXT PRIMARY KEY, owner TEXT, body TEXT, name TEXT, data BLOB)')
+            db.execute('CREATE TABLE IF NOT EXISTS conversations (id TEXT PRIMARY KEY, owner TEXT, scope TEXT, body TEXT)')
             # Additive migration preserves existing documents, proposals and decisions.
             columns = {r[1] for r in db.execute('PRAGMA table_info(proposals)')}
             for column in ('author', 'reviewer', 'comment', 'created_at', 'resolved_at'):
@@ -87,6 +100,21 @@ class Store:
                     doc = validate(raw)
                     db.execute('INSERT OR IGNORE INTO docs VALUES (?,?,?)',
                                (doc['id'], doc['version'], json.dumps(doc, ensure_ascii=False)))
+            if extended:
+                db.execute('CREATE TABLE IF NOT EXISTS migrations (name TEXT PRIMARY KEY)')
+                flag = db.execute("INSERT OR IGNORE INTO migrations VALUES ('synthetic-library-v1')")
+                if flag.rowcount:
+                    existing = {row[0] for row in db.execute('SELECT DISTINCT id FROM docs')}
+                    library = ROOT / 'data/library.json'
+                    for entry in json.loads(library.read_text(encoding='utf-8')):
+                        if entry['id'] in existing:
+                            continue
+                        doc = validate(entry)
+                        db.execute('INSERT INTO docs VALUES (?,?,?)', (doc['id'], doc['version'], json.dumps(doc, ensure_ascii=False)))
+                        original = ROOT / 'data/library' / Path(entry['filename']).name
+                        if original.is_file():
+                            db.execute('INSERT INTO originals VALUES (?,?,?,?)',
+                                       (doc['id'], doc['version'], original.name, original.read_bytes()))
 
     @contextmanager
     def db(self):
@@ -101,13 +129,16 @@ class Store:
         with self.db() as db:
             return [json.loads(r[0]) for r in db.execute('SELECT body FROM docs ORDER BY id,v')]
 
-    def propose(self, doc, actor, author=None):
+    def propose(self, doc, actor, author=None, original=None):
         if actor not in (*ROLES, 'lead'):
             raise PermissionError('Неизвестный профиль')
         doc = validate(doc)
         with self.db() as db:
-            return db.execute("INSERT INTO proposals(body,state,author,created_at) VALUES (?,'pending',?,?)",
+            proposal = db.execute("INSERT INTO proposals(body,state,author,created_at) VALUES (?,'pending',?,?)",
                               (json.dumps(doc, ensure_ascii=False), author or actor, now())).lastrowid
+            if original:
+                db.execute("INSERT INTO proposed_files VALUES (?,?,?)", (proposal, *original))
+            return proposal
 
     def pending(self, actor):
         return [(r['n'], r['document']) for r in self.reviews(actor) if r['state'] == 'pending']
@@ -138,6 +169,9 @@ class Store:
             if len(chunks([*current, doc])) > 1000:
                 raise ValueError('Лимит учебной базы — 1000 действующих разделов. Документ не опубликован.')
             db.execute('INSERT INTO docs VALUES (?,?,?)', (doc['id'], doc['version'], json.dumps(doc, ensure_ascii=False)))
+            db.execute('INSERT INTO originals SELECT ?, ?, name, data FROM proposed_files WHERE n=?',
+                       (doc['id'], doc['version'], n))
+            db.execute('DELETE FROM proposed_files WHERE n=?', (n,))
             db.execute("UPDATE proposals SET state='approved',reviewer=?,resolved_at=? WHERE n=?",
                        (reviewer or actor, now(), n))
 
@@ -151,3 +185,57 @@ class Store:
                                 (reviewer or actor, comment.strip(), now(), n))
             if cursor.rowcount != 1:
                 raise ValueError('Предложение уже обработано или отсутствует')
+            db.execute('DELETE FROM proposed_files WHERE n=?', (n,))
+
+    def upload_private(self, owner, role, doc, filename, content):
+        if not 0 < len(content) <= 5 * 1024 * 1024:
+            raise ValueError('Размер файла должен быть от 1 байта до 5 МиБ')
+        if not owner or role not in ROLES:
+            raise PermissionError('Войдите в свою учётную запись')
+        identifier = 'personal-' + uuid4().hex
+        doc = validate({**doc, 'id': identifier, 'roles': [role], 'version': 1})
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if db.execute('SELECT COUNT(*) FROM private_docs WHERE owner=?', (owner,)).fetchone()[0] >= 10:
+                raise ValueError('Можно хранить до десяти личных документов')
+            db.execute('INSERT INTO private_docs VALUES (?,?,?,?,?)',
+                       (identifier, owner, json.dumps(doc, ensure_ascii=False), Path(filename).name, content))
+        return identifier
+
+    def private(self, owner):
+        if not owner:
+            return []
+        with self.db() as db:
+            return [json.loads(row[0]) for row in db.execute('SELECT body FROM private_docs WHERE owner=?', (owner,))]
+
+    def delete_private(self, owner, identifier):
+        with self.db() as db:
+            db.execute('DELETE FROM private_docs WHERE owner=? AND id=?', (owner, identifier))
+
+    def original(self, role, owner, row):
+        # Recheck both ACLs in the same consistent database snapshot as the bytes.
+        with self.db() as db:
+            db.execute('BEGIN')
+            if row.get('private'):
+                value = db.execute('SELECT body,name,data FROM private_docs WHERE owner=? AND id=?',
+                                   (owner, row['id'])).fetchone()
+                return (value[1], value[2]) if value and role in with_seniors(json.loads(value[0])['roles']) else None
+            current = db.execute('SELECT body FROM docs WHERE id=? ORDER BY v DESC LIMIT 1', (row['id'],)).fetchone()
+            if not current or role not in with_seniors(json.loads(current[0])['roles']):
+                return None
+            target = db.execute('SELECT body,name,data FROM docs JOIN originals USING (id,v) WHERE id=? AND v=?',
+                                (row['id'], row['version'])).fetchone()
+            return (target[1], target[2]) if target and role in with_seniors(json.loads(target[0])['roles']) else None
+
+    def conversations(self, owner, scope):
+        with self.db() as db:
+            return [(row[0], json.loads(row[1])) for row in db.execute(
+                'SELECT id,body FROM conversations WHERE owner=? AND scope=? ORDER BY rowid DESC LIMIT 25', (owner, scope))]
+
+    def save_conversation(self, owner, scope, identifier, data):
+        with self.db() as db:
+            db.execute('INSERT INTO conversations VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body '
+                       'WHERE owner=excluded.owner AND scope=excluded.scope',
+                       (identifier, owner, scope, json.dumps(data, ensure_ascii=False)))
+            db.execute('DELETE FROM conversations WHERE owner=? AND id NOT IN '
+                       '(SELECT id FROM conversations WHERE owner=? ORDER BY rowid DESC LIMIT 25)', (owner, owner))
