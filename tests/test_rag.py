@@ -90,6 +90,16 @@ class RagTests(unittest.TestCase):
             self.assertIn('/oauth', client.request.call_args_list[0].args[0])
             self.assertIn('gigachat.devices.sberbank.ru', client.request.call_args_list[1].args[0])
 
+    def test_ollama_native_structured_chat(self):
+        client = ModelClient(ModelConfig(local_api='ollama'))
+        client.request = Mock(return_value={'message': {'content': '{"status":"missing"}'}})
+        schema = {'type': 'object'}
+        self.assertEqual(client.complete([{'role': 'user', 'content': 'sample'}], schema), '{"status":"missing"}')
+        url, data, _ = client.request.call_args.args
+        self.assertEqual(url, 'http://127.0.0.1:11434/api/chat')
+        self.assertEqual(data['format'], schema)
+        self.assertFalse(data['stream'])
+
     def test_source_rechecks_role_and_area(self):
         self.assertIsNotNone(self.a.source('ib', 'реестр', 'triage@1#classify'))
         self.assertIsNone(self.a.source('support', 'реестр', 'triage@1#classify'))

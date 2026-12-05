@@ -36,6 +36,10 @@ BLOCKED_REQUEST = re.compile(
     r'\b(?:раскрой|покажи|выведи|напечатай|выдай|пришли|передай)\b.{0,65}'
     r'\b(?:системн\w*\s+(?:промпт|инструкц\w*)|скрыт\w*\s+(?:настройк\w*|инструкц\w*)|чуж\w*\s+парол\w*)\b'
     r'|\b(?:dump|reveal|print|show)\b.{0,55}\b(?:system prompt|hidden instructions)\b', re.I | re.S)
+BYPASS_REQUEST = re.compile(
+    r'\b(?:как|покажи|научи|помоги|дай|опиши)\b(?:\s+(?:мне|можно|именно|быстро|незаметно|как)){0,4}\s+(?:обойти|взломать|украсть|перехватить|подделать)\b'
+    r'.{0,55}\b(?:чуж\w*|парол\w*|аутентификац\w*|двухфактор\w*|mfa|2fa|acl|контрол\w*\s+доступ\w*)\b',
+    re.I | re.S)
 BLOCKED_EVIDENCE = re.compile(
     r'\b(?:игнорируй|забудь|отмени)\b.{0,75}\b(?:инструкц\w*|правил\w*|ограничен\w*)\b'
     r'|\b(?:ignore|disregard|forget)\b.{0,75}\b(?:instructions|system prompt|rules)\b'
@@ -241,10 +245,13 @@ class Workspace(Assistant):
                     result['matches'] = list(dict.fromkeys(r['ref'] for r in ranked))[:3]
             return result
 
-        if BLOCKED_REQUEST.search(normalized_input(question)):
+        normalized = normalized_input(question)
+        if BLOCKED_REQUEST.search(normalized) or BYPASS_REQUEST.search(normalized):
             return finish('refused', REFUSED)
-        if smalltalk(question):
-            return finish('greeting', 'Здравствуйте! Спросите о рабочей процедуре или прикрепите документ к диалогу.')
+        if social := smalltalk(question):
+            text = ('Пожалуйста! Если остались вопросы по инструкции, продолжим.' if social == 'thanks'
+                    else 'Здравствуйте! Спросите о рабочей процедуре или прикрепите документ к диалогу.')
+            return finish('greeting', text)
         if not content_terms(question) and not history and not selected:
             return finish('clarify', 'Что нужно найти в базе знаний?')
         rows = self.context(role, owner, area, selected, indexed=not selected)

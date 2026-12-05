@@ -28,7 +28,10 @@ def content_terms(text):
 
 
 def smalltalk(question):
-    return bool(GREETING.search(question)) and not content_terms(GREETING.sub(' ', question))
+    greeting = GREETING.search(question)
+    if not greeting or content_terms(GREETING.sub(' ', question)) - {'дело', 'вопрос', 'порядок'}:
+        return None
+    return 'thanks' if re.search(r'спасибо|благодар', greeting[0], re.I) else 'greeting'
 
 
 def section_hits(question, rows):

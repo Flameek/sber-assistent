@@ -21,3 +21,17 @@ jobs:
       - run: python demo/files/verify_materials.py
       - run: python -m kb.evaluate --split holdout
       - run: python -m kb.evaluate --split regression
+  elastic:
+    if: github.ref_name == 'ml-v2'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: docker compose up -d --wait --wait-timeout 180 elastic
+      - run: docker compose run --build --rm --no-deps -T -e KB_TEST_ES=1 app python -m unittest -v tests.test_elastic_live
+      - if: failure()
+        run: docker compose logs --tail 80 elastic
+      - if: always()
+        run: docker compose down --volumes
