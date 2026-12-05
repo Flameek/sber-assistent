@@ -21,7 +21,7 @@ def run(page):
         sidebar.get_by_text(name, exact=True).click()
     def ask(question):
         page.get_by_role('tab', name='Помощник', exact=True).click()
-        box = page.get_by_placeholder('Вопрос по инструкциям')
+        box = page.get_by_placeholder('Вопрос по базе знаний')
         box.fill(question)
         box.press('Enter')
     def latest():
@@ -30,22 +30,22 @@ def run(page):
         print('PASS:', message, flush=True)
     def propose(doc):
         page.get_by_role('tab', name='Документы', exact=True).click()
-        page.locator('input[type=file]').set_input_files({'name':'instruction.json','mimeType':'application/json',
+        page.locator('input[type=file]').last.set_input_files({'name':'instruction.json','mimeType':'application/json',
                                                         'buffer':json.dumps(doc,ensure_ascii=False).encode()})
         page.get_by_role('button', name='Отправить на проверку', exact=True).click()
         expect(page.get_by_text('передано тимлиду', exact=False)).to_be_visible()
 
-    mode('Поиск по инструкциям')
+    mode('Классический поиск (ТЗ)')
     profile('Стажёр ИБ')
     ask('Как получить доступ к реестру?')
     expect(latest()).to_contain_text('Доступ на чтение')
-    latest().get_by_text('Почему выбран этот ответ', exact=True).click()
+    latest().get_by_text('Как выбраны источники', exact=True).click()
     expect(latest()).to_contain_text('приоритет 30')
     check('актуальная инструкция и объяснение приоритета')
 
     ask('Как классифицировать инцидент по влиянию?')
     expect(latest()).to_contain_text('УЧ-ИБ-7')
-    latest().get_by_text('Первичная классификация инцидента · triage@1#classify', exact=True).click()
+    latest().get_by_text('Первичная классификация инцидента · Версия 1 · classify', exact=True).click()
     latest().get_by_role('button', name='Открыть раздел инструкции', exact=True).click()
     page.wait_for_function("new URL(location.href).searchParams.get('source')==='triage@1#classify'")
     profile('Стажёр поддержки')
@@ -107,7 +107,7 @@ def run(page):
         mode('ИИ-ответ')
         ask('Как получить доступ к реестру?')
         expect(latest()).to_contain_text('КУРС-03', timeout=180000)
-        expect(latest()).to_contain_text('Модель:', timeout=180000)
+        expect(latest()).to_contain_text('qwen2.5:1.5b', timeout=180000)
         check('реальная LLM отвечает по новой версии с источником')
         system('Учебная SIEM')
         ask('Как разобрать событие в SIEM?')

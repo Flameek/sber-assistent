@@ -20,6 +20,15 @@ jobs:
       - run: curl --retry 10 --retry-all-errors --retry-delay 2 -fsS http://127.0.0.1:8501/_stcore/health
       - run: docker compose exec -T -e KB_TEST_ES=1 app python -m unittest discover -s tests -v
       - run: docker compose exec -T app python -m kb.evaluate --backend elastic --split regression
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: Полный путь в Chrome с личной загрузкой
+        run: |
+          python -m pip install -r requirements.txt playwright==1.55.0
+          docker compose exec -T app python -c "from kb.users import Users; db=Users(); db.create('defense-owner','temporary-fixture-password','ib'); db.create('defense-stranger','temporary-fixture-password','ib')"
+          python scripts/verify_v2_ui.py
       - if: failure()
         run: docker compose logs --tail 120
       - if: always()
@@ -58,7 +67,19 @@ jobs:
         env:
           MODEL_TAG: ${{ matrix.model }}
           LLM_TIMEOUT: '180'
+          LLM_LOCAL_API: ollama
         run: python scripts/defense_check.py --model "$MODEL_TAG" --out acceptance.json
+      - name: Опубликовать фактические ответы синтетического теста
+        if: always()
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          report = Path('acceptance.json')
+          if report.is_file():
+              for turn in json.loads(report.read_text())['turns']:
+                  print(json.dumps({k: turn[k] for k in ('case','got','pass','generation','ms','answer','error')}, ensure_ascii=False))
+          PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:

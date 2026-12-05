@@ -28,15 +28,18 @@ class ModelConfig:
     base_url: str = 'http://127.0.0.1:11434/v1'
     external_enabled: bool = False
     timeout: float = 120
+    local_api: str = 'openai'
 
     @classmethod
     def from_env(cls):
         provider = os.getenv('LLM_PROVIDER', 'local')
+        base_url = os.getenv('LLM_BASE_URL', 'http://127.0.0.1:11434/v1')
         return cls(provider=provider,
                    model=os.getenv('LLM_MODEL', 'GigaChat' if provider == 'gigachat' else 'qwen2.5:1.5b'),
-                   base_url=os.getenv('LLM_BASE_URL', 'http://127.0.0.1:11434/v1'),
+                   base_url=base_url,
                    external_enabled=os.getenv('ALLOW_EXTERNAL_LLM', 'false').lower() == 'true',
-                   timeout=float(os.getenv('LLM_TIMEOUT', '120')))
+                   timeout=float(os.getenv('LLM_TIMEOUT', '120')),
+                   local_api=os.getenv('LLM_LOCAL_API', 'ollama' if urlparse(base_url).port == 11434 else 'openai'))
 
 
 def local_url(url):
@@ -60,6 +63,8 @@ class ModelClient:
         self._lock = threading.Lock()
         if self.config.provider not in ('local', 'gigachat'):
             raise ModelError('Неизвестный LLM_PROVIDER. Используйте local или gigachat.')
+        if self.config.provider == 'local' and self.config.local_api not in ('ollama', 'openai'):
+            raise ModelError('Для LLM_LOCAL_API выберите ollama или openai.')
         if self.config.provider == 'local' and not local_url(self.config.base_url):
             raise ModelError('Для локальной модели нужен loopback/private IP или имя сервиса ollama/llama.')
         if self.config.provider == 'gigachat' and not self.config.external_enabled:
@@ -108,9 +113,13 @@ class ModelClient:
             return self._token
 
     def complete(self, messages, schema=None):
-        body = {'model': self.config.model, 'messages': messages, 'temperature': 0,
-                'max_tokens': 900, 'stream': False}
-        if self.config.provider == 'gigachat':
+        native = self.config.provider == 'local' and self.config.local_api == 'ollama'
+        body = {'model': self.config.model, 'messages': messages, 'stream': False}
+        if native:
+            url = self.config.base_url.rstrip('/').removesuffix('/v1') + '/api/chat'
+            headers = {}
+            body.update(format=schema or 'json', options={'temperature': 0, 'num_predict': 520})
+        elif self.config.provider == 'gigachat':
             url = 'https://gigachat.devices.sberbank.ru/api/v1/chat/completions'
             headers = {'Authorization': 'Bearer ' + self.gigachat_token()}
         else:
@@ -118,9 +127,12 @@ class ModelClient:
             headers = {}
             body['response_format'] = ({'type': 'json_schema', 'json_schema': {'name': 'kb_answer', 'strict': True, 'schema': schema}}
                                        if schema else {'type': 'json_object'})
+        if not native:
+            body.update(temperature=0, max_tokens=900)
         result = self.request(url, body, headers)
         try:
-            content = result['choices'][0]['message']['content']
+            message = result['message'] if native else result['choices'][0]['message']
+            content = message['content']
             if not isinstance(content, str):
                 raise ValueError
             return content
