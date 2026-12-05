@@ -8,7 +8,7 @@ from .backend import Local
 from .corpus import chunks, digest
 from .llm import ModelError
 from .dialogue import resolve_dialogue
-from .grounding import DEICTIC, READING_ACTION, REFERENCE, SOURCE_QUESTION, content_terms, document_support, section_hits, smalltalk
+from .grounding import DEICTIC, READING_ACTION, REFERENCE, SOURCE_QUESTION, content_terms, document_support, related, section_hits, smalltalk, unsupported_quantity
 from .rag import Assistant, quotes
 from .retrieval import lexical, retrieve, tokens
 from .topics import row_topic
@@ -128,7 +128,27 @@ def evidence_by_document(ranked, selected, maximum=12):
     return [group[i] for i in range(maximum) for group in sets if i < len(group)][:maximum]
 
 
-def validated_answer(raw, evidence, *, exact=False):
+# Keywords in normative text signal constraints. Keeping the original avoids turning
+# a narrowly permitted action into a general recommendation.
+CONSTRAINT = re.compile(r'\b(?:не|нельзя|только|без|запрещ\w*|согласован\w*|only|not|never|unless)\b', re.I)
+
+
+def supported_wording(text, quotations):
+    joined = ' '.join(quotations)
+    normalized = lambda value: ' '.join(value.casefold().split())
+    if normalized(text) in normalized(joined):
+        return True
+    if CONSTRAINT.search(joined) or CONSTRAINT.search(text):
+        return False
+    words = content_terms(text)
+    cited = content_terms(joined)
+    if not words:
+        return False
+    overlap = sum(1 if word in cited else max((related(word, term) for term in cited), default=0) for word in words)
+    return overlap / len(words) >= 0.73
+
+
+def validated_answer(raw, evidence, *, exact=False, question=''):
     raw = raw.strip()
     if raw.startswith('```') and raw.endswith('```'):
         raw = raw.split('\n', 1)[-1][:-3].strip()
@@ -142,6 +162,7 @@ def validated_answer(raw, evidence, *, exact=False):
         if not isinstance(claims, list) or len(claims) > 12 or bool(claims) != (status == 'answer'):
             raise ValueError
         output, used = [], {}
+        normalized_question = ' '.join(question.casefold().split()).strip(' ?!.')
         for claim in claims:
             text = claim['text'].strip()
             ids = claim['quote_ids']
@@ -151,14 +172,19 @@ def validated_answer(raw, evidence, *, exact=False):
             if not text:
                 raise ValueError
             records = [evidence[str(i)] for i in ids]
-            if set(re.findall(r'\d+', text)) - set(re.findall(r'\d+', ' '.join(quote for _, quote in records))):
+            if question and ' '.join(text.casefold().split()).strip(' ?!.') == normalized_question:
+                continue
+            if not exact and set(re.findall(r'\d+', text)) - set(re.findall(r'\d+', ' '.join(quote for _, quote in records))):
                 raise ValueError
             refs = []
             for row, quote in records:
                 refs.append(row['ref'])
                 used.setdefault(row['ref'], (row, []))[1].append(quote)
+            quotations = list(dict.fromkeys(quote for _, quote in records))
             if exact:
-                text = '\n'.join(dict.fromkeys(quote for _, quote in records))
+                text = '\n'.join(quotations)
+            elif not supported_wording(text, quotations):
+                text = 'Точная выдержка\n' + '\n'.join(quotations)
             output.append(text + ' [' + ', '.join(dict.fromkeys(refs)) + ']')
     except (AttributeError, KeyError, TypeError, ValueError):
         raise ModelError('Модель вернула ответ без проверяемых ссылок. Повторите вопрос или переключитесь на поиск.') from None
@@ -168,7 +194,9 @@ def validated_answer(raw, evidence, *, exact=False):
         if not (len(text) <= 180 and text.endswith('?') and not re.search(r'[\r\n<>\[\]]|https?://', text)):
             text = 'Какой документ или ситуацию вы имеете в виду?'
     else:
-        text = {'answer': '\n\n'.join(output), 'missing': MISSING, 'refused': REFUSED,
+        if status == 'answer' and not output:
+            status = 'missing'
+        text = {'answer': '\n\n'.join(dict.fromkeys(output)), 'missing': MISSING, 'refused': REFUSED,
                 'conflict': 'В источниках есть несовместимые указания. Уточните версию или обратитесь к тимлиду ИБ.'}[status]
     return status, text, [portable_source(row, '\n'.join(dict.fromkeys(qs))) for row, qs in used.values()]
 
@@ -296,8 +324,8 @@ class Workspace(Assistant):
         if selected and (OVERVIEW.search(question) or not ranked):
             ordered = list({r['ref']: r for r in ranked + rows}.values())
             ranked = evidence_by_document(ordered, selected, maximum=20)
-        if not ranked:
-            return finish('missing', MISSING)
+        if not ranked or selected and unsupported_quantity(question, rows):
+            return finish('missing', MISSING, ranked=ranked)
         candidates = ranked[:12]
         conflicts = []
         if len(selected) < 2:
@@ -387,9 +415,9 @@ class Workspace(Assistant):
             messages[0]['content'] += '\nВыбери выдержки для точной цитаты, дословные цитаты оформит сервер.'
         raw = self.model.complete(messages, schema=ANSWER_SCHEMA)
         try:
-            return validated_answer(raw, evidence, exact=bool(QUOTE.search(question)))
+            return validated_answer(raw, evidence, exact=bool(QUOTE.search(question)), question=question)
         except ModelError:
             messages[0]['content'] += ('\nПовтори только корректный JSON. Скопируй номера из quote_id. '
                                        'Если нет проверяемой цитаты, верни missing и пустой claims.')
             raw = self.model.complete(messages, schema=ANSWER_SCHEMA)
-            return validated_answer(raw, evidence, exact=bool(QUOTE.search(question)))
+            return validated_answer(raw, evidence, exact=bool(QUOTE.search(question)), question=question)

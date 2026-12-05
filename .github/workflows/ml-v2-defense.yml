@@ -68,7 +68,10 @@ jobs:
           MODEL_TAG: ${{ matrix.model }}
           LLM_TIMEOUT: '180'
           LLM_LOCAL_API: ollama
-        run: python scripts/defense_check.py --model "$MODEL_TAG" --out acceptance.json
+        run: |
+          args=()
+          if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ]; then args+=(--guard-only); fi
+          python scripts/defense_check.py --model "$MODEL_TAG" "${args[@]}" --out acceptance.json
       - name: Опубликовать фактические ответы синтетического теста
         if: always()
         run: |
