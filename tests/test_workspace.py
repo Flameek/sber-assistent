@@ -67,6 +67,10 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn('Повторные экземпляры', page2['text'])
         result = self.find.ask('ib', 'Дословно о повторных письмах', owner='alice', selected=[key])
         self.assertTrue(any(s.get('page') == 2 for s in result['sources']))
+        result = self.ask.ask('ib', 'Процитируй страницу 2 про рассылку', owner='alice', selected=[key])
+        self.assertEqual({s.get('page') for s in result['sources']}, {2})
+        self.assertFalse(result['generated'])
+        self.assertEqual(self.model.calls, [])
         docx = ROOT / 'data/library/role-cycle-v1.docx'
         key = self.private(docx.name, docx.read_bytes())
         rows = self.find.context('ib', 'alice', None, [key])
@@ -149,9 +153,8 @@ class WorkspaceTests(unittest.TestCase):
                                             '# 2. Доставка\n\nПриём описи завершает курьер.').encode())
         history = []
         question = 'Кто подтверждает проверку маяка?'
-        for turn, prompt in enumerate([question, 'А в каком разделе?', 'И сколько времени?',
-                                       'А это где примерно?', 'Тогда что означает он?',
-                                       'А это можно повторить?', 'А по пункту 2 что написано?']):
+        for prompt in [question, 'А в каком разделе?', 'И сколько времени?', 'А это где примерно?',
+                       'Тогда что означает он?', 'А это можно повторить?', 'А по пункту 2 что написано?']:
             result = self.ask.ask('ib', prompt, owner='alice', selected=[first], history=history)
             history.append({'question': prompt, 'selected': [first], 'result': result})
             self.assertTrue(all(source['ref'].startswith(first) for source in result['sources']))
@@ -212,6 +215,16 @@ class WorkspaceTests(unittest.TestCase):
         result = self.ask.ask('ib', 'Какова температура хранения образца Арктур?', owner='alice', selected=[key])
         self.assertEqual(result['kind'], 'missing')
         self.assertFalse(self.model.calls)
+        result = self.ask.ask('ib', 'Чему равна масса образца в граммах?', owner='alice', selected=[key])
+        self.assertEqual(result['kind'], 'missing')
+        self.assertFalse(self.model.calls)
         key = self.private('storage.txt', 'Образец Арктур хранят при 10 degrees Celsius.'.encode())
         result = self.ask.ask('ib', 'Какова температура хранения образца Арктур?', owner='alice', selected=[key])
         self.assertTrue(result['generated'])
+
+    def test_defense_scoring_ignores_numbers_inside_citation_references(self):
+        from scripts.defense_check import expected_facts
+
+        self.assertFalse(expected_facts('Данные уточняются. [personal-4738@1#section-0047]', ('47',)))
+        self.assertFalse(expected_facts('Срок 147 минут. [report@1#section-047]', ('47',)))
+        self.assertTrue(expected_facts('Срок 47 минут. [report@1#section-024]', ('47',)))

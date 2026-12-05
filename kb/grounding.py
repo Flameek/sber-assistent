@@ -18,11 +18,11 @@ SOURCE_QUESTION = re.compile(r'\b(?:документ\w*|регламент\w*|п
 READING_ACTION = re.compile(r'\b(?:процитир\w*|цитат\w*|дословн\w*|перескаж\w*|резюме|обзор|сравн\w*|целиком)\b', re.I)
 
 
-QUANTITY = re.compile(r'\b(?:сколько|чему рав[неньеят]+|каков[ао]?|какой|какая)\b', re.I)
+QUANTITY = re.compile(r'\b(?:сколько|чему\s+рав[а-яё]+|каков[ао]?|какой|какая)\b', re.I)
 MEASURE = {
     'mass': (r'килограмм\w*|грамм\w*|масса|вес', r'килограмм\w*|грамм\w*|kg|lbs?|pounds?|grams?|kilograms?'),
     'distance': (r'километр\w*|сантиметр\w*|миллиметр\w*|длина|расстояние',
-                 r'километр\w*|сантиметр\w*|миллиметр\w*|km|cm|mm|met[er]{2}s?|miles?'),
+                 r'километр\w*|сантиметр\w*|миллиметр\w*|km|cm|mm|met(?:er|re)s?|miles?'),
     'temperature': (r'градус\w*|температур\w*', r'градус\w*|цельси\w*|degrees?|fahrenheit|celsius|°[cfс]'),
 }
 

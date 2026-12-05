@@ -161,7 +161,7 @@ def validated_answer(raw, evidence, *, exact=False, question=''):
             raise ValueError
         if not isinstance(claims, list) or len(claims) > 12 or bool(claims) != (status == 'answer'):
             raise ValueError
-        output, used = [], {}
+        output, used, rendered_quotes = [], {}, set()
         normalized_question = ' '.join(question.casefold().split()).strip(' ?!.')
         for claim in claims:
             text = claim['text'].strip()
@@ -176,15 +176,22 @@ def validated_answer(raw, evidence, *, exact=False, question=''):
                 continue
             if not exact and set(re.findall(r'\d+', text)) - set(re.findall(r'\d+', ' '.join(quote for _, quote in records))):
                 raise ValueError
+            quotations = list(dict.fromkeys(quote for _, quote in records))
+            if exact or not supported_wording(text, quotations):
+                fresh = []
+                for row, quote in records:
+                    key = (row['ref'], quote)
+                    if key not in rendered_quotes:
+                        rendered_quotes.add(key)
+                        fresh.append((row, quote))
+                records = fresh
+                if not records:
+                    continue
+                text = ('Точная выдержка\n' if not exact else '') + '\n'.join(quote for _, quote in records)
             refs = []
             for row, quote in records:
                 refs.append(row['ref'])
                 used.setdefault(row['ref'], (row, []))[1].append(quote)
-            quotations = list(dict.fromkeys(quote for _, quote in records))
-            if exact:
-                text = '\n'.join(quotations)
-            elif not supported_wording(text, quotations):
-                text = 'Точная выдержка\n' + '\n'.join(quotations)
             output.append(text + ' [' + ', '.join(dict.fromkeys(refs)) + ']')
     except (AttributeError, KeyError, TypeError, ValueError):
         raise ModelError('Модель вернула ответ без проверяемых ссылок. Повторите вопрос или переключитесь на поиск.') from None
@@ -302,26 +309,29 @@ class Workspace(Assistant):
             READING_ACTION.search(question) and (len(selected) > 1 or SOURCE_QUESTION.search(question)))))
         ranked = retrieve(rows, query, ranking)
         focused_rows = [r for r in rows if r['ref'] in focus]
+        explicit_quote = False
         if REFERENCE.search(question) and (selected or focus):
             target = rows if selected else [r for r in rows if doc_key(r) in {doc_key(item) for item in focused_rows}]
             exact_rows = section_hits(question, target)
             if not exact_rows:
                 return finish('missing', 'В открытом документе такой раздел или страница не найдены.', ranked=ranked)
             if QUOTE.search(question):
+                explicit_quote = True
                 ranked = exact_rows
+                focused_rows = exact_rows
                 focus = tuple(r['ref'] for r in exact_rows)
         if focus and REFERENCE.search(question):
             ranked = list({r['ref']: r for r in focused_rows + ranked}.values())
         # Separate broad clauses so a query mentioning two systems can surface both.
         clauses = [c.strip() for c in re.split(r'[?;\n]+|\s+(?:и|а также)\s+(?=как\b|кто\b|где\b|когда\b|сколько\b|что\b)', question) if tokens(c)]
-        if len(clauses) > 1:
+        if len(clauses) > 1 and not explicit_quote:
             leaders = [hit[0] for clause in clauses[:5] if (hit := retrieve(rows, clause, ranking))]
             ranked = list({r['ref']: r for r in leaders + ranked}.values())
         if focus:
             ranked = list({r['ref']: r for r in ranked + focused_rows}.values())
         if DEICTIC.search(question) and not focus and not dialogue and not selected and len(content_terms(question)) <= 2:
             return finish('clarify', 'Какой документ или процедуру вы имеете в виду?', ranked=ranked)
-        if selected and (OVERVIEW.search(question) or not ranked):
+        if selected and not explicit_quote and (OVERVIEW.search(question) or not ranked):
             ordered = list({r['ref']: r for r in ranked + rows}.values())
             ranked = evidence_by_document(ordered, selected, maximum=20)
         if not ranked or selected and unsupported_quantity(question, rows):
@@ -338,7 +348,7 @@ class Workspace(Assistant):
         candidates = evidence_by_document(candidates, selected)
         if not candidates:
             return finish('missing', MISSING, ranked=ranked)
-        if not self.model:
+        if not self.model or explicit_quote:
             probes = clauses if len(clauses) > 1 else [question]
             eligible = set().union(*(document_support(probe, candidates, rows, focus, broad=broad) for probe in probes))
             if not selected and not focus:
@@ -363,7 +373,10 @@ class Workspace(Assistant):
                     matched = lexical([{**r, 'title': ''} for r in excerpts], lookup)
                     quote = matched[0][2]['text'] if matched else quote
                 sources.append(portable_source(row, quote))
-            return finish('answer', '\n\n'.join(s['quote'] + ' [' + s['ref'] + ']' for s in sources), sources, ranked)
+            result = finish('answer', '\n\n'.join(s['quote'] + ' [' + s['ref'] + ']' for s in sources), sources, ranked)
+            if explicit_quote:
+                result.update(model='Точная выдержка', provider='retrieval')
+            return result
         if selected and WHOLE_DOCUMENT.search(question):
             ordered = sorted(rows, key=lambda row: (selected.index(doc_key(row)), row['ref']))
             batches = []

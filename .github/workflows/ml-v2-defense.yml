@@ -1,10 +1,5 @@
 name: Приёмка ml-v2
 on:
-  push:
-    branches: [ml-v2]
-    paths:
-      - '.github/workflows/ml-v2-defense.yml'
-      - 'scripts/defense_check.py'
   workflow_dispatch:
 permissions:
   contents: read
@@ -68,10 +63,7 @@ jobs:
           MODEL_TAG: ${{ matrix.model }}
           LLM_TIMEOUT: '180'
           LLM_LOCAL_API: ollama
-        run: |
-          args=()
-          if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ]; then args+=(--guard-only); fi
-          python scripts/defense_check.py --model "$MODEL_TAG" "${args[@]}" --out acceptance.json
+        run: python scripts/defense_check.py --model "$MODEL_TAG" --out acceptance.json
       - name: Опубликовать фактические ответы синтетического теста
         if: always()
         run: |
