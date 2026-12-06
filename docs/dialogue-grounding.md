@@ -42,6 +42,9 @@ Qwen 2.5 в промежуточной версии задавала лишне�
 |---|---:|---:|---:|---|
 | Qwen 2.5 7B Instruct Q4_K_M | 5/10 | 7,95 с | 24,32 с | 4,57 ГБ из 5,41 ГБ в VRAM |
 | Qwen 3.5 4B с `LLM_THINK=false` | 7/10 | 7,09 с | 9,36 с | 3,36 ГБ, полностью GPU |
+| Qwen 3.5 9B с `LLM_THINK=false` | 7/10 | 18,86 с | 31,38 с | 3,91 ГБ из 6,40 ГБ в VRAM |
+
+Qwen 3.5 9B нашла прямую цитату об отсутствии следующего адресата в «Инее» и прямо ответила про запрет выдачи без карточки. Она пропустила условия хранения в составном запросе и при исправлении назвала Ирину без явного указания её роли. У обеих Qwen 3.5 суммарно по 7 из 10 строгих проверок. Профилем по умолчанию осталась 4B с меньшей задержкой и полным размещением на GPU.
 
 В промежуточном прогоне Qwen 3.5 одновременно восстановила обе роли и сообщила, что одна из них не подтверждена. Проверка исправления теперь требует полного ответа без пометки о недостающей части. Ниже результаты финального прогона Qwen 3.5 4B.
 
@@ -51,12 +54,15 @@ Qwen 2.5 в промежуточной версии задавала лишне�
 
 Отдельный прогон из шести прежних ходов про VPN и уточнения прошёл 2 из 6. Модель дала инструкцию новичку и нашла порядок обращения по ошибке сертификата после явного уточнения. При продолжении она добавила лишний шаг из процедуры подключения, затем пересказала подключение вместо диагностики. Нейтральный вопрос о возможностях и неопределённое «Куда это нужно направить?» тоже обработаны неверно. Эти результаты ограничивают готовность к повседневному использованию.
 
-Прошли все 91 серверный тест, включая три интеграции с локальным Elasticsearch 8.17.4. Браузерная проверка в Chromium на отдельной SQLite-базе прошла с двумя вложениями, скачиванием, проверкой доступа из другого аккаунта, повтором ответа и управлением пользователями и согласованиями. Браузерный прогон проверял интерфейс в режиме локального поиска без генерации. Живую генерацию на новых файлах измеряли отдельно.
+Прошли все 91 серверный тест, включая три интеграции с локальным Elasticsearch 8.17.4. Браузерная проверка в Chromium на отдельной SQLite-базе прошла с двумя вложениями, скачиванием, проверкой доступа из другого аккаунта, повтором ответа и управлением пользователями и согласованиями. Этот прогон проверял интерфейс в режиме локального поиска без генерации.
+
+Отдельно в Chromium загрузили новую личную памятку «маяк-талисман.md» и провели три хода с Qwen 3.5 4B. Модель нашла Марка Осина, а затем Раду Жукову с кликабельными ссылками. Когда пользователь исключил обоих, модель сообщила, что не нашла следующего адресата. Памятка прямо говорила, что другого адресата нет. Последний ответ безопасно воздержался от рекомендации, но пропустил это предложение как основание для ответа.
 
 ## Воспроизведение
 
 ```bash
 ollama pull qwen3.5:4b
+ollama pull qwen3.5:9b
 ollama pull qwen2.5:7b-instruct-q4_K_M
 ollama pull qwen3:4b-instruct
 ollama pull gemma3:4b
@@ -65,8 +71,10 @@ LLM_MODEL=qwen2.5:7b-instruct-q4_K_M python scripts/check_dialogue.py --out .loc
 LLM_MODEL=qwen3:4b-instruct python scripts/check_dialogue.py --out .local/dialogue-qwen3.json
 LLM_MODEL=gemma3:4b python scripts/check_dialogue.py --out .local/dialogue-gemma.json
 LLM_MODEL=qwen3.5:4b python scripts/check_dialogue.py --out .local/dialogue-qwen35.json
+LLM_MODEL=qwen3.5:9b LLM_THINK=false python scripts/check_dialogue.py --out .local/dialogue-qwen359.json
 LLM_MODEL=qwen3.5:4b python scripts/check_dialogue.py --journey no-escalation --out .local/dialogue-no-escalation.json
+LLM_MODEL=qwen3.5:4b python scripts/check_chat_quality.py --journey network --journey asking --out .local/dialogue-vpn.json
 python -m unittest discover -s tests -q
 ```
 
-Контекст Ollama на стенде был 8192. Проверить его можно через `ollama ps`. Размеры пакетов моделей опубликованы в реестре Ollama. [Qwen 2.5 7B](https://ollama.com/library/qwen2.5:7b-instruct-q4_K_M) · [Qwen3 4B Instruct](https://ollama.com/library/qwen3:4b-instruct) · [Gemma 3 4B](https://ollama.com/library/gemma3:4b) · [Qwen 3.5 4B](https://ollama.com/library/qwen3.5:4b)
+Контекст Ollama на стенде был 8192. Проверить его можно через `ollama ps`. Размеры пакетов моделей опубликованы в реестре Ollama. [Qwen 2.5 7B](https://ollama.com/library/qwen2.5:7b-instruct-q4_K_M) · [Qwen3 4B Instruct](https://ollama.com/library/qwen3:4b-instruct) · [Gemma 3 4B](https://ollama.com/library/gemma3:4b) · [Qwen 3.5 4B](https://ollama.com/library/qwen3.5:4b) · [Qwen 3.5 9B](https://ollama.com/library/qwen3.5:9b)
