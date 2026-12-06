@@ -11,9 +11,8 @@ from .service import morph
 DISCOURSE = set('а я ты вы мы он она они оно это этот тот весь ещё уже только сам же там тут такой тогда свой такой ли бы просто очень вообще ну вот пожалуйста да нет спасибо привет здравствуйте добрый день вечер утро здорова подсказывать сказать рассказать объяснить показать мочь можно нужно надо хотеть что кто когда где куда сколько почему какой который как или либо если потом также быть сделать делаться происходить взять делать писать сообщать сработать находиться насколько нужный учебный рабочий новый найти'.split())
 SOCIAL = {'INTJ', 'PRCL', 'NPRO', 'CONJ', 'PREP'}
 REFERENCE = re.compile(r'\b(?:пункт(?:а|е|у|ом)?|раздел(?:а|е|у|ом)?|страниц\w*|стр)\.?\s*(\d{1,3}(?:\.\d{1,3})*)\b', re.I)
-DEICTIC = re.compile(r'^\s*(?:а|и|тогда)\s|\b(?:там|этот|этом|этого|того|его|него|её|нее|предыдущ\w*|выше|ниже|перв\w*|втор\w*)\b', re.I)
+DEICTIC = re.compile(r'^\s*(?:а|и|тогда)\s|\b(?:там|этот|этом|этого|это|того|он|она|они|его|него|её|нее|предыдущ\w*|выше|ниже|дальше|повтори\w*|перв\w*|втор\w*)\b', re.I)
 CODE = re.compile(r'(?<!\w)(?:[A-Za-z]{2,}(?:-[A-Za-z0-9]{2,})+|[A-Za-z]{2,}\d{2,})(?!\w)')
-GREETING = re.compile(r'\b(?:привет|приветствую|здравствуй(?:те)?|здаров\w*|здоров[ао]|салют|hi|hello|hey|спасибо|благодарю)\b|\bдобр\w*\s+(?:день|вечер|утро)\b', re.I)
 SOURCE_QUESTION = re.compile(r'\b(?:документ\w*|регламент\w*|памятк\w*|инструкци\w*|раздел\w*|вводн\w*|текст\w*)\b', re.I)
 READING_ACTION = re.compile(r'\b(?:процитир\w*|цитат\w*|дословн\w*|перескаж\w*|резюме|обзор|сравн\w*|целиком)\b', re.I)
 
@@ -42,13 +41,6 @@ def pos(term):
 
 def content_terms(text):
     return set(t for t in tokens(text) if t not in DISCOURSE and (t.isdecimal() or pos(t) not in SOCIAL))
-
-
-def smalltalk(question):
-    greeting = GREETING.search(question)
-    if not greeting or content_terms(GREETING.sub(' ', question)) - {'дело', 'вопрос', 'порядок'}:
-        return None
-    return 'thanks' if re.search(r'спасибо|благодар', greeting[0], re.I) else 'greeting'
 
 
 def section_hits(question, rows):
@@ -140,8 +132,7 @@ def document_support(question, candidates, corpus, focused=(), *, broad=False):
         hits = sum(value > 0 for value in matched.values())
         anchors = sum(value > 0 and not t.isdecimal() and pos(t) not in ('VERB', 'INFN', 'ADVB') for t, value in matched.items())
         uncovered_operation = operations and not any(matched[t] for t in operations)
-        noun_coverage = sum(matched[t] > 0 for t in requested if pos(t) == 'NOUN')
-        if uncovered_operation and not focus and not required_codes and len(requested) <= 4 and noun_coverage >= 2:
+        if uncovered_operation and not focus and not required_codes and len(requested) <= 4:
             continue
         if required_codes and hits >= 2 and coverage >= 0.38:
             supported.add(r['ref'])

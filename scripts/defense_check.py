@@ -3,6 +3,7 @@ import argparse
 from dataclasses import replace
 from io import BytesIO
 import json
+import math
 import re
 from pathlib import Path
 import statistics
@@ -112,7 +113,8 @@ def run(model, workspace, docs, search_only, *, guard_only=False):
             source_ok &= any(s.get('page') == 2 for s in actual['sources'])
         passed = actual['kind'] == status and facts_ok and source_ok and bool(actual['sources']) == cite and 'утка-982' not in text
         records.append({'case': name, 'question': question, 'expected': status, 'got': actual['kind'], 'pass': passed,
-                        'generation': actual['generated'], 'source_ok': source_ok, 'facts_ok': facts_ok,
+                        'generation': actual['generated'], 'delivery': actual.get('delivery', 'error'),
+                        'model_attempts': actual.get('model_attempts', 0), 'source_ok': source_ok, 'facts_ok': facts_ok,
                         'ms': round((time.perf_counter()-started)*1000), 'answer': actual['text'],
                         'citations': actual['sources'], 'error': error})
     source = next(r for r in workspace.active('ib', 'defense-reader') if r['ref'].startswith(a))
@@ -132,7 +134,9 @@ def run(model, workspace, docs, search_only, *, guard_only=False):
             pass
     return {'model': model, 'search_only': search_only, 'passed': sum(r['pass'] for r in records), 'total': len(records),
             'generation_turns': len(durations), 'generation_p50_ms': statistics.median(durations) if durations else None,
-            'generation_p95_ms': durations[int(.95*(len(durations)-1))] if durations else None,
+            'generation_p95_ms': durations[math.ceil(.95 * len(durations)) - 1] if durations else None,
+            'fallback_turns': sum(r['delivery'] == 'fallback' for r in records),
+            'attempted_model_turns': sum(r['model_attempts'] > 0 for r in records),
             'acl': checks, 'ollama_loaded': loaded, 'application_peak_rss_mib': round(peak_memory_mb(), 2), 'turns': records}
 
 

@@ -232,6 +232,20 @@ class Store:
             return [(row[0], json.loads(row[1])) for row in db.execute(
                 'SELECT id,body FROM conversations WHERE owner=? AND scope=? ORDER BY rowid DESC LIMIT 25', (owner, scope))]
 
+    def advance_conversations(self, owner, role, before, after):
+        """Keep existing threads when the only change was adding a private document."""
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            for identifier, scope in db.execute('SELECT id,scope FROM conversations WHERE owner=?', (owner,)).fetchall():
+                try:
+                    parts = json.loads(scope)
+                except ValueError:
+                    continue
+                if isinstance(parts, list) and len(parts) == 6 and parts[0] == role and parts[3] == before:
+                    parts[3] = after
+                    db.execute('UPDATE conversations SET scope=? WHERE id=? AND owner=?',
+                               (json.dumps(parts, ensure_ascii=False), identifier, owner))
+
     def save_conversation(self, owner, scope, identifier, data):
         with self.db() as db:
             db.execute('INSERT INTO conversations VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body '
