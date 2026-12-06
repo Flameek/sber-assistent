@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 
 from app import create_app
 from kb.backend import Local
-from kb.chat_protocol import CHECK, PLAN
+from kb.chat_protocol import CHECK
 from kb.llm import ModelConfig
 from kb.store import Store
 from kb.users import Users
@@ -18,20 +18,20 @@ from kb.users import Users
 class FixtureModel:
     config = ModelConfig(model='fixture')
 
+    def __init__(self):
+        self.turns = []
+
     def complete(self, messages, schema=None, **options):
         system = messages[0]['content']
         payload = json.loads(messages[-1]['content'])
         if system == CHECK:
-            return json.dumps({'verdicts': [{'id': c['id'], 'kind': 'requirement', 'refs': [payload['evidence'][0]['id']],
-                                              'basis': 'Проверено по источнику и запросу.', 'support': True, 'relevant': True, 'reason': 'ok'}
-                                             for c in payload['paragraphs']], 'uncovered': [], 'searches': []})
-
-        if system == PLAN:
-            return json.dumps({'intent': 'work', 'objective': payload['current'], 'related': False, 'refer': False, 'include_library': False,
-                               'tools': [{'kind': 'search', 'query': payload['current'],
-                                          'scope': 'auto', 'mode': 'find'}]})
+            return json.dumps({'verdicts': [{'id': c['id'], 'kind': 'requirement',
+                                               'quotes': [{'id': ref['id'], 'text': ref['text'][:150]} for ref in c['sources']],
+                                               'basis': 'Проверено по источнику и запросу.', 'decision': 'ok'}
+                                              for c in payload['paragraphs']], 'uncovered': [], 'direct_quote': {'id': 0, 'text': ''}})
+        self.turns.append(payload)
         source = payload['evidence'][0]
-        return json.dumps({'paragraphs': [source['text']]})
+        return json.dumps({'action': 'answer', 'blocks': [{'text': source['text'], 'refs': [source['id']]}], 'tools': []})
 
 
 
@@ -44,7 +44,8 @@ class AppTests(unittest.TestCase):
         self.password = 'temporary-web-password'
         for username, role in (('alice', 'ib'), ('bob', 'ib'), ('operator', 'lead')):
             self.users.create(username, self.password, role)
-        self.app = create_app(self.store, Local(), FixtureModel())
+        self.model = FixtureModel()
+        self.app = create_app(self.store, Local(), self.model)
         self.client = TestClient(self.app, headers={'X-KB-Client': 'web'})
         self.client.__enter__()
         self.addCleanup(self.client.__exit__, None, None, None)
@@ -79,7 +80,7 @@ class AppTests(unittest.TestCase):
         renamed = self.client.patch(path, json={'title': 'Вход в сеть', 'rev': 1}).json()
         self.assertEqual(renamed['title'], 'Вход в сеть')
         diagnostics = self.client.get('/api/technical', params={'identifier': chat['id']}).json()['recent'][0]
-        self.assertEqual(diagnostics['attempts'], 3)
+        self.assertEqual(diagnostics['attempts'], 2)
         self.assertEqual(diagnostics['stages']['verification']['status'], 'ok')
         repeated = self.client.post(path + '/turns', json={'regenerate': True, 'rev': renamed['rev']})
         self.assertEqual(len(json.loads(repeated.text.splitlines()[-1])['chat']['messages']), 1)
@@ -116,6 +117,18 @@ class AppTests(unittest.TestCase):
         another = self.client.post('/api/chats').json()
         self.assertEqual(self.client.patch('/api/chats/' + another['id'],
                                           json={'rev': 0, 'selected': [second['key']]}).status_code, 404)
+
+    def test_context_is_scoped_to_the_current_chat(self):
+        self.login('alice')
+        first, second = [self.client.post('/api/chats').json() for _ in range(2)]
+        marker = 'Как подключить VPN на стенде Сапфир?'
+        for chat, rev, question in ((first, 0, marker), (second, 0, 'Как подключить VPN?'),
+                                    (first, 1, 'Какой профиль VPN выбрать?')):
+            response = self.client.post(f'/api/chats/{chat["id"]}/turns', json={'question': question, 'rev': rev})
+            self.assertEqual(response.status_code, 200)
+            self.assertIn('chat', json.loads(response.text.splitlines()[-1]))
+        self.assertEqual(self.model.turns[1]['dialogue'], [])
+        self.assertEqual(self.model.turns[2]['dialogue'], [marker])
 
     def test_batch_is_atomic_if_a_document_is_invalid(self):
         self.login('alice')

@@ -32,10 +32,28 @@ def model():
     return SentenceTransformer(MODEL_NAME, device=os.getenv('KB_EMBED_DEVICE', 'cpu'))
 
 
-@lru_cache(maxsize=4096)
+def encode(texts, prefix):
+    if not MODEL_NAME.startswith('ollama:'):
+        return model().encode([prefix + text for text in texts], normalize_embeddings=True, prompt='')
+    from .llm import ModelClient, ModelConfig, ModelError
+
+    client = ModelClient(ModelConfig(base_url=os.getenv('LLM_BASE_URL', 'http://127.0.0.1:11434/v1'), timeout=12))
+    url = client.config.base_url.rstrip('/').removesuffix('/v1') + '/api/embed'
+    options = {'num_gpu': 0} if os.getenv('KB_EMBED_DEVICE', 'cpu') == 'cpu' else {}
+    vectors = []
+    for start in range(0, len(texts), 16):
+        batch = texts[start:start + 16]
+        result = client.request(url, {'model': MODEL_NAME.removeprefix('ollama:'), 'input': batch, 'options': options})
+        rows = result.get('embeddings') if isinstance(result, dict) else None
+        if not isinstance(rows, list) or len(rows) != len(batch):
+            raise ModelError('Модель поиска вернула некорректные векторы.')
+        vectors.extend(rows)
+    return vectors
+
+
 def encode_query(question):
-    # prompt="" отключает приставку из настроек модели — свои приставки мы добавляем сами.
-    return model().encode('query: ' + question, normalize_embeddings=True, prompt='')
+    # Do not keep previous chat messages in a global cache.
+    return encode([question], 'query: ')[0]
 
 
 def similarities(rows, question):
@@ -43,13 +61,17 @@ def similarities(rows, question):
     import numpy as np
 
     texts = [r['title'] + '. ' + r['text'] for r in rows]
+    personal = {text for row, text in zip(rows, texts) if row.get('private')}
     with _passages_lock:
-        new = [t for t in dict.fromkeys(texts) if t not in _passages]
+        new = [t for t in dict.fromkeys(texts) if t in personal or t not in _passages]
+        fresh = {}
         if new:
-            vectors = model().encode(['passage: ' + t for t in new], normalize_embeddings=True, prompt='')
-            _passages.update(zip(new, vectors))
-        passages = np.array([_passages[t] for t in texts])
-        for text in texts:
+            fresh = dict(zip(new, encode(new, 'passage: ')))
+            _passages.update((t, v) for t, v in fresh.items() if t not in personal)
+        passages = np.array([fresh[t] if t in fresh else _passages[t] for t in texts])
+        for text in dict.fromkeys(texts):
+            if text in personal:
+                continue
             _passages.move_to_end(text)
         while len(_passages) > 1600:
             _passages.popitem(last=False)

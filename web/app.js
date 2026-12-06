@@ -653,7 +653,8 @@ async function showTechnical() {
       unavailable:'недоступно',unavailable_attachment:'вложение недоступно',local_model_required:'нужна локальная модель'};
     const reasons = {irrelevant:'мимо вопроса',unsupported:'источник не подтверждает',wrong_context:'не учтены условия',
       misclassified:'неверный тип абзаца',unsafe:'проверка безопасности',redundant:'повтор',missing_verdict:'нет вердикта',
-      invalid_block:'неверная структура или ссылка',invalid_literal:'расхождение с источником'};
+      invalid_block:'неверная структура или ссылка',invalid_literal:'расхождение с источником',
+      invalid_proof:'подтверждающий фрагмент не совпал с источником'};
     for (const item of data.recent) {
       const row = table.insertRow();
       for (const value of [item.action || '—',item.delivery,item.attempts,item.ms]) row.append(el('td',String(value)));

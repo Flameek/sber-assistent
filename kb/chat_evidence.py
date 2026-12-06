@@ -73,14 +73,19 @@ class Knowledge:
 
     def search(self, pool, query, survey, focus):
         attachments = [r for r in pool if doc_key(r) in self.selected]
-        known = [r for r in pool if r['ref'] in focus]
-        ranked = retrieve(pool, query) if query else []
-        local = retrieve(attachments, query) if query else []
+        known = [r for r in pool if r['ref'] in focus][:2]
+        ranked = retrieve(pool, query)[:5] if query else []
+        if known and not survey:
+            keys = {doc_key(r) for r in known}
+            siblings = [r for r in pool if doc_key(r) in keys and r not in known]
+            adjacent = retrieve(siblings, query) if query else []
+            adjacent = list({r['ref']: r for r in adjacent + siblings}.values())
+            ranked = ranked[:2] + known + adjacent[:2] + ranked[2:]
         if survey:
-            local = by_document(list({r['ref']: r for r in local + attachments}.values()))
-        elif attachments and len(attachments) <= 8:
-            local = list({r['ref']: r for r in local + attachments}.values())
-        ranked = by_document(list({r['ref']: r for r in interleave([local, ranked, known])}.values()))[:10]
+            ranked = by_document(list({r['ref']: r for r in ranked + attachments}.values()))
+        elif len(attachments) <= 6:
+            ranked += attachments
+        ranked = list({r['ref']: r for r in ranked}.values())[:8]
 
         # A selected historic version can be read as a document. Keep it
         # out of current-policy resolution and mark its status for synthesis.
@@ -97,6 +102,10 @@ class Knowledge:
         chunks = [sorted(passages(r['text']), key=lambda p: -len(terms & content_terms(p))) for r in ranked]
         items = [[(r, p, 'passage', p) for p in group] for r, group in zip(ranked, chunks)]
         return interleave(items)[:7], conflicts, len(ranked)
+
+    def previous_matches(self, question):
+        # An unanswered previous turn still supplies topic terms from this chat.
+        return [r['ref'] for r in retrieve(self.pool('auto'), question, mode='bm25')[:2]]
 
     def fetch(self, tools, focus=()):
         batches = []

@@ -5,12 +5,16 @@ import re
 import time
 
 from .chat_evidence import Knowledge, document_rows, passages, sources_for
-from .chat_protocol import ANSWER_SCHEMA, AUDIT_SCHEMA, CHECK, PLAN, PLAN_SCHEMA, WRITE, complete_json
+from .chat_protocol import ANSWER_SCHEMA, AUDIT_SCHEMA, CHECK, WRITE, complete_json
 from .llm import ModelError
 from .service import morph
 from .workspace import BLOCKED_EVIDENCE, BLOCKED_REQUEST, BYPASS_REQUEST, REFUSED, doc_key, normalized_input
 
-NO_MODEL = 'Сейчас не удалось подготовить проверенный ответ. Попробуйте повторить запрос.'
+NO_MODEL = 'Сейчас не удалось получить ответ от модели. Попробуйте повторить запрос.'
+NO_INFORMATION = 'В доступных инструкциях я не нашёл подтверждённого ответа на этот вопрос.'
+OUTSIDE = 'Я помогаю применять внутренние инструкции по информационной безопасности. Этот запрос вне моей специализации.'
+SOCIAL = 'Я помогаю найти внутреннюю инструкцию ИБ, разобраться в её условиях и определить следующий шаг. Можете задать рабочий вопрос или приложить документ.'
+CLARIFY = 'Уточните, о какой системе, документе или рабочей ситуации идёт речь.'
 STAGES = {'understand': 'Уточняю смысл запроса…', 'search': 'Ищу подходящие источники…',
           'write': 'Собираю ответ…', 'verify': 'Проверяю ответ по источникам…'}
 TRAINING_SCOPE = re.compile(r'\b(?:учебн\w*|демонстрационн\w*|тестов\w*)\b', re.I)
@@ -93,7 +97,7 @@ def dialogue_context(history, allowed):
             break
         remaining -= len(user) + len(answer)
         recent.append({'user': user, **({'assistant': answer} if answer else {})})
-        if len(recent) <= 3 and turn['result']['kind'] in ('answer', 'partial'):
+        if len(recent) == 1 and turn['result']['kind'] in ('answer', 'partial'):
             focus.extend(s['ref'] for s in sources)
     return list(reversed(recent)), list(dict.fromkeys(focus))[:5]
 
@@ -128,18 +132,29 @@ def candidate_blocks(data, knowledge):
 
 def review_blocks(data, candidates):
     counts = Counter(v['id'] for v in data['verdicts'])
-    verified = {v['id']: v for v in data['verdicts'] if counts[v['id']] == 1
-                and v['support'] and v['relevant'] and v['reason'] == 'ok' and v['basis'].strip()}
-    accepted = [{'text': item['text'], 'kind': verified[item['id']]['kind'], 'refs': verified[item['id']]['refs']}
-                for item in candidates if item['id'] in verified]
-    reasons = {v['id']: v['reason'] if v['reason'] != 'ok' else 'unsupported' if not v['support'] else 'irrelevant'
-               for v in data['verdicts'] if counts[v['id']] == 1}
-    rejected = [{'text': item['text'], 'reason': reasons.get(item['id'], 'missing_verdict')}
-                for item in candidates if item['id'] not in verified]
+    verdicts = {v['id']: v for v in data['verdicts'] if counts[v['id']] == 1}
+    accepted, rejected = [], []
+    for item in candidates:
+        verdict = verdicts.get(item['id'])
+        if verdict is None:
+            rejected.append('missing_verdict')
+            continue
+        if verdict['decision'] != 'ok' or not verdict['basis'].strip():
+            rejected.append(verdict['decision'] if verdict['decision'] != 'ok' else 'unsupported')
+            continue
+        sources = {source['id']: source['text'] for source in item['sources']}
+        quotes = verdict['quotes']
+        normalized = lambda text: ' '.join(normalized_input(text).casefold().split())
+        if (len(quotes) != len(sources) or {q['id'] for q in quotes} != sources.keys()
+                or any(not normalized(q['text']) or normalized(q['text']) not in normalized(sources[q['id']])
+                       for q in quotes)):
+            rejected.append('invalid_proof')
+            continue
+        accepted.append({'text': item['text'], 'kind': verdict['kind'], 'refs': list(sources)})
     return accepted, rejected
 
 
-def render(blocks, knowledge, intent, uncovered):
+def render(blocks, knowledge, intent, uncovered, *, conflict=False, delivery=None):
     public, source_records = [], []
     for block in blocks:
         kind, text = block['kind'], block['text']
@@ -155,7 +170,7 @@ def render(blocks, knowledge, intent, uncovered):
         public.append({'text': text, 'refs': refs, 'kind': kind})
     if uncovered and not any(b['kind'] in ('gap', 'question') for b in blocks):
         public.append({'text': 'Полный ответ по доступным материалам подтвердить не удалось.', 'refs': [], 'kind': 'gap'})
-    for rows in knowledge.conflicts.values():
+    for rows in knowledge.conflicts.values() if conflict else ():
         records = [(row, next(passages(row['text']))) for row in rows]
         refs = list(dict.fromkeys(row['ref'] for row in rows))
         if any(b['refs'] == refs for b in public):
@@ -165,7 +180,7 @@ def render(blocks, knowledge, intent, uncovered):
                        'kind': 'conflict', 'refs': refs})
     kinds = {b['kind'] for b in public}
     if not public:
-        return notice('missing', NO_MODEL)
+        return notice('missing', NO_INFORMATION)
     if kinds & {'requirement', 'inference'}:
         kind = 'partial' if kinds & {'question', 'gap', 'conflict'} else 'answer'
     elif 'conflict' in kinds:
@@ -176,7 +191,7 @@ def render(blocks, knowledge, intent, uncovered):
         kind = 'missing'
     else:
         kind = 'refused' if intent == 'outside' else 'conversation'
-    return result(kind, public, sources_for(source_records), delivery='model' if blocks else kind)
+    return result(kind, public, sources_for(source_records), delivery=delivery or ('model' if blocks else kind))
 
 
 class ChatAssistant:
@@ -248,50 +263,71 @@ class ChatAssistant:
         assistant_reference = next((t['assistant'] for t in reversed(dialogue) if 'assistant' in t), '')
         users = [t['user'] for t in dialogue]
 
-        yield {'stage': STAGES['understand']}
-        plan = call('understanding', PLAN, {'dialogue': users, 'assistant_reference': assistant_reference,
-                    'attachments': attachment_titles, 'current': question}, PLAN_SCHEMA, 680)
-        if plan is None:
-            yield finish(notice('missing', NO_MODEL))
-            return
-        intent = plan['intent']
         knowledge = Knowledge(list(allowed.values()), selected, [r['ref'] for r in active])
-        tools = plan['tools']
-        if intent == 'work' and not tools:
-            tools = [{'kind': 'search', 'query': plan['objective'][:240], 'scope': 'auto', 'mode': 'find'}]
-        context = {'dialogue': users,
-                   'assistant_reference': assistant_reference if plan['refer'] else '',
-                   'intent': intent, 'attachments': attachment_titles}
-        focus = focus if plan['related'] else []
-        diagnostics['understanding']['tools'] = len(tools)
-
-        def contextual_tools(requests):
-            if not selected or plan['include_library']:
-                return requests
-            return [{**tool, 'scope': 'attached'} if tool['kind'] == 'search' else tool for tool in requests]
+        previous_sources = list(dict.fromkeys(allowed[ref]['title'] for ref in focus))
+        if not focus and users:
+            focus = knowledge.previous_matches(users[-1])
+        lookup = {'kind': 'search', 'query': question[:500], 'scope': 'auto', 'mode': 'find'}
 
         def fetch(requests):
             timing = time.perf_counter()
+            metric = diagnostics.setdefault('search', {'ms': 0, 'errors': 0})
             try:
-                knowledge.fetch(contextual_tools(requests), focus)
+                knowledge.fetch(requests, focus)
             except (OSError, RuntimeError, ImportError):
-                previous = diagnostics.get('search', {})
-                diagnostics['search'] = {**previous, 'status': 'error', 'errors': previous.get('errors', 0) + 1,
-                                         'ms': previous.get('ms', 0) + round((time.perf_counter() - timing) * 1000)}
+                metric.update(status='error', errors=metric['errors'] + 1)
                 return False
-            diagnostics['search'] = {'status': 'ok' if knowledge.items else 'empty' if requests else 'skipped',
-                                     'ms': round((time.perf_counter() - timing) * 1000)
-                                     + diagnostics.get('search', {}).get('ms', 0),
-                                     'lookups': len(knowledge.lookups), 'passages': len(knowledge.items),
-                                     'conflicts': len(knowledge.conflicts)}
+            finally:
+                metric['ms'] += round((time.perf_counter() - timing) * 1000)
+            metric.update(status='ok' if knowledge.items else 'empty', lookups=len(knowledge.lookups),
+                          passages=len(knowledge.items), conflicts=len(knowledge.conflicts))
             return True
 
-        if tools:
-            yield {'stage': STAGES['search']}
-        if not fetch(tools):
+        yield {'stage': STAGES['search']}
+        if not fetch([lookup]):
             yield finish(notice('missing', 'Поиск по доступным материалам не завершился. Попробуйте повторить запрос.'))
             return
-        if tools and all(t['kind'] == 'catalog' for t in tools):
+
+        context = {'dialogue': users, 'previous': assistant_reference,
+                   'previous_sources': previous_sources, 'attachments': attachment_titles}
+
+        def compose(can_search):
+            materials = {'evidence': [knowledge.proof(i) for i in knowledge.items], 'can_search': can_search,
+                         'unresolved': [[{'title': r['title'], 'text': next(passages(r['text']))}
+                                         for r in rows] for rows in knowledge.conflicts.values()],
+                         **context, 'current': question}
+            return call('generation', WRITE, materials, ANSWER_SCHEMA, 1000)
+
+        yield {'stage': STAGES['understand']}
+        data = compose(True)
+        if data is not None and data['action'] == 'search':
+            requests = [tool for tool in data['tools'] if tool['kind'] == 'search' and
+                        tool['query'].strip() and tool['query'].casefold().strip() != lookup['query'].casefold().strip()]
+            if requests:
+                yield {'stage': STAGES['search']}
+                if not fetch(requests):
+                    yield finish(notice('missing', 'Поиск по доступным материалам не завершился. Попробуйте повторить запрос.'))
+                    return
+            yield {'stage': STAGES['write']}
+            data = compose(False)
+        if data is None:
+            yield finish(notice('missing', NO_MODEL))
+            return
+
+        action = intent = data['action']
+        diagnostics['understanding'] = {'status': 'ok', 'action': action}
+        if action in ('outside', 'social'):
+            yield finish(notice('refused' if action == 'outside' else 'conversation',
+                                OUTSIDE if action == 'outside' else SOCIAL))
+            return
+        if action == 'catalog':
+            # The catalogue is an independent metadata lookup. Do not mix it with initial content hits.
+            knowledge = Knowledge(list(allowed.values()), selected, [r['ref'] for r in active])
+            tools = [t for t in data['tools'] if t['kind'] == 'catalog'] or [
+                {'kind': 'catalog', 'query': '', 'scope': 'auto', 'mode': 'survey'}]
+            if not fetch(tools):
+                yield finish(notice('missing', 'Каталог сейчас недоступен. Попробуйте повторить запрос.'))
+                return
             hits = list({row['ref']: (row, quote) for row, quote, _, _ in knowledge.items.values()}.values())
             if not hits:
                 yield finish(notice('catalog', 'По этому запросу в доступном каталоге документы не найдены.'))
@@ -300,56 +336,44 @@ class ChatAssistant:
             yield finish(result('catalog', [{'text': '**Документы из вашей библиотеки**\n\n' + names,
                                              'refs': [row['ref'] for row, _ in hits]}], sources_for(hits)))
             return
-        best, uncovered, feedback = [], [], {}
-        for attempt in range(2):
-            yield {'stage': STAGES['write']}
-            data = call('generation', WRITE, {**context, 'lookups': knowledge.lookups,
-                        'evidence': [knowledge.proof(i) for i in knowledge.items], 'review': feedback,
-                        'current': question}, ANSWER_SCHEMA, 1000)
-            if data is None:
-                feedback = {'format': 'Нужен корректный структурированный ответ.'}
-                continue
-            candidates = [{'id': i, 'text': text.strip()} for i, text in enumerate(data['paragraphs'], 1)
-                          if safe_text(text, 800)]
-            invalid = ['invalid_block'] * (len(data['paragraphs']) - len(candidates))
-            if invalid:
-                metric = diagnostics['generation']
-                metric['invalid_blocks'] = metric.get('invalid_blocks', 0) + len(invalid)
-            if not candidates:
-                diagnostics['generation']['status'] = 'empty'
-                feedback = {'rejected': invalid or ['Пустой ответ']}
-                continue
-            yield {'stage': STAGES['verify']}
-            audit = call('verification', CHECK, {'dialogue': users, 'paragraphs': candidates,
-                         'evidence': [knowledge.proof(i) for i in knowledge.items], 'current': question},
-                         AUDIT_SCHEMA, 950)
-            if audit is None:
-                feedback = {'format': 'Черновик не удалось проверить.'}
-                continue
-            accepted, rejected = review_blocks(audit, candidates)
-            accepted, invalid_proof = candidate_blocks({'blocks': accepted}, knowledge)
-            invalid.extend(invalid_proof)
-            gaps = audit['uncovered']
-            diagnostics['verification'].update(accepted=len(accepted), rejected=len(rejected) + len(invalid_proof),
-                                               uncovered=len(gaps), reasons=dict(Counter(
-                                                   [item['reason'] for item in rejected] + invalid_proof)))
-            if not rejected and not invalid and not gaps:
-                best, uncovered = accepted, []
-                break
-            def quality(blocks, gaps):
-                return (sum(b['kind'] in ('requirement', 'inference') for b in blocks),
-                        -len(gaps), bool(blocks))
-            if quality(accepted, gaps) > quality(best, uncovered) or not best:
-                best, uncovered = accepted, gaps
-            feedback = {'rejected': invalid + rejected, 'uncovered': gaps}
-            extra = [t for t in contextual_tools(audit['searches']) if all(
-                (t['kind'], t['scope'], t['query'].casefold()) != (s['kind'], s['scope'], s['query'].casefold())
-                for s in knowledge.lookups)]
-            if attempt == 0 and intent == 'work' and extra:
-                yield {'stage': STAGES['search']}
-                if not fetch(extra):
-                    break
-            elif not rejected and not invalid and any(b['kind'] in ('gap', 'question') for b in accepted):
-                break
+        if action in ('missing', 'search', 'conflict'):
+            yield finish(render([], knowledge, 'work', [], conflict=action == 'conflict'))
+            return
 
-        yield finish(render(best, knowledge, intent, uncovered))
+        candidates = [{'id': i, 'text': block['text'].strip(),
+                       'sources': [knowledge.proof(ref) for ref in block['refs']]}
+                      for i, block in enumerate(data['blocks'], 1) if safe_text(block['text'], 650)
+                      and len(set(block['refs'])) == len(block['refs'])
+                      and all(ref in knowledge.items for ref in block['refs'])
+                      and (action != 'clarify' or not block['refs'])]
+        malformed = len(data['blocks']) - len(candidates)
+        if not candidates:
+            diagnostics['generation']['status'] = 'empty'
+            yield finish(notice('clarify', CLARIFY) if action == 'clarify' else render([], knowledge, 'work', []))
+            return
+        yield {'stage': STAGES['verify']}
+        audit = call('verification', CHECK, {'dialogue': users, 'previous_sources': previous_sources,
+                     'paragraphs': candidates, 'current': question},
+                     AUDIT_SCHEMA, 950)
+        if audit is None:
+            yield finish(notice('missing', NO_MODEL))
+            return
+        accepted, rejected = review_blocks(audit, candidates)
+        accepted, invalid_proof = candidate_blocks({'blocks': accepted}, knowledge)
+        reasons = Counter(rejected + invalid_proof + ['invalid_block'] * malformed)
+        diagnostics['verification'].update(accepted=len(accepted), rejected=sum(reasons.values()),
+                                           uncovered=len(audit['uncovered']), reasons=dict(reasons))
+        if action == 'clarify' and not any(b['kind'] == 'question' for b in accepted):
+            yield finish(notice('clarify', CLARIFY))
+        else:
+            delivery = None
+            direct = audit['direct_quote']
+            bound = {s['id']: s for item in candidates for s in item['sources']}
+            source = bound.get(direct['id'])
+            if (action == 'answer' and not accepted and source and source['kind'] == 'passage'
+                    and source['current'] and safe_text(direct['text'], 240) and direct['text'] in source['text']):
+                diagnostics['verification']['direct_quote'] = True
+                accepted = [{'text': direct['text'], 'kind': 'requirement', 'sources': [source]}]
+                delivery = 'verified_quote'
+            yield finish(render(accepted, knowledge, 'work', audit['uncovered'] or (bool(reasons) and not delivery),
+                                delivery=delivery))

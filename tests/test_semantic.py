@@ -7,7 +7,9 @@ from unittest.mock import patch
 
 from kb import semantic
 from kb.backend import Local
+from kb.llm import ModelError
 from kb.rag import Assistant
+from kb.retrieval import retrieve
 from kb.store import Store
 from kb.topics import names_other_system
 
@@ -67,3 +69,23 @@ class SemanticFallbackTests(unittest.TestCase):
     def test_conflict_is_still_detected(self):
         result = self.ask('ib', 'Сколько ждать перед передачей дежурной смене?', ref='escal-a@1')
         self.assertEqual(result['kind'], 'conflict')
+
+    def test_hybrid_keeps_lexical_results_if_the_optional_embedding_service_fails(self):
+        rows = [{'ref': 'token@1#usage', 'title': 'Аппаратный токен', 'text': 'Возврат в сервисное окно.'}]
+        with patch.dict(os.environ, KB_SEMANTIC='1'), patch.object(semantic, 'similarities', side_effect=ModelError):
+            self.assertEqual(retrieve(rows, 'возврат токена', 'hybrid'), rows)
+
+    def test_local_embedding_calls_are_batched_and_stay_on_configured_local_ollama(self):
+        from kb.llm import ModelClient
+
+        def fake(url, body):
+            self.assertEqual(url, 'http://127.0.0.1:11434/api/embed')
+            self.assertEqual(body['model'], 'bge-m3')
+            self.assertEqual(body['options'], {'num_gpu': 0})
+            self.assertLessEqual(len(body['input']), 16)
+            return {'embeddings': [[1.0, 0.0] for _ in body['input']]}
+
+        with patch.dict(os.environ, KB_EMBED_DEVICE='cpu', LLM_BASE_URL='http://127.0.0.1:11434/v1'), \
+             patch.object(semantic, 'MODEL_NAME', 'ollama:bge-m3'), patch.object(ModelClient, 'request', side_effect=fake) as request:
+            self.assertEqual(len(semantic.encode(['sample'] * 17, 'passage: ')), 17)
+            self.assertEqual(request.call_count, 2)

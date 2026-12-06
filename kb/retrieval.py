@@ -5,6 +5,7 @@ import math
 import re
 
 from . import latent, semantic
+from .llm import ModelError
 from .service import lemma
 
 STOP = frozenset('а и в во для за из к ко на о об от перед по при про с со у или я это как что где какой какая какие мне мне-то ли блин черт нахер сука блять бля хуй пиздец'.split())
@@ -82,7 +83,14 @@ def retrieve(rows, query, mode='hybrid'):
         if use_latent or semantic.enabled():
             embeddings = latent if use_latent else semantic
             minimum = 0.30 if use_latent else semantic.THRESHOLD
-            pairs = sorted(zip(embeddings.similarities(rows, query), rows), key=lambda x: (-x[0], x[1]['ref']))
+            try:
+                similarities = embeddings.similarities(rows, query)
+            except ModelError:
+                if mode == 'dense':
+                    raise
+                # The optional local embedding service does not interrupt hybrid lookup.
+                similarities = ()
+            pairs = sorted(zip(similarities, rows), key=lambda x: (-x[0], x[1]['ref']))
             stable = [(sim, row) for sim, row in pairs[:25] if sim >= minimum]
             if mode in ('lsa', 'dense'):
                 return [row for _, row in stable]

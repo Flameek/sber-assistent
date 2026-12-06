@@ -8,7 +8,7 @@ from unittest.mock import patch
 from kb.backend import Local
 from kb.chat import ChatAssistant, backed_text, candidate_blocks, dialogue_context, review_blocks
 from kb.chat_evidence import Knowledge
-from kb.chat_protocol import CHECK, PLAN, WRITE
+from kb.chat_protocol import CHECK, WRITE
 from kb.importer import import_document
 from kb.llm import ModelConfig
 from kb.store import Store
@@ -19,18 +19,19 @@ def lookup(query, *, kind='search', scope='auto', mode='find'):
     return {'kind': kind, 'query': query, 'scope': scope, 'mode': mode}
 
 
-def plan(*tools, intent='work', objective='', related=False):
-    return {'intent': intent, 'objective': objective, 'related': related, 'refer': False, 'include_library': False, 'tools': list(tools)}
+def draft(*blocks, action='answer', tools=()):
+    return {'action': action, 'blocks': list(blocks), 'tools': list(tools)}
 
 
 def block(text, *refs, kind='requirement'):
     return {'text': text, 'refs': list(refs), 'kind': kind}
 
 
-def audit(payload, uncovered=(), searches=()):
-    return {'verdicts': [{'id': b['id'], 'kind': b['kind'], 'refs': b['refs'],
-                          'basis': 'Проверено по источнику и запросу.', 'support': True, 'relevant': True, 'reason': 'ok'} for b in payload['blocks']],
-            'uncovered': list(uncovered), 'searches': list(searches)}
+def audit(payload, uncovered=()):
+    return {'verdicts': [{'id': b['id'], 'kind': b['kind'],
+                          'quotes': [{'id': ref['id'], 'text': ref['text'][:150]} for ref in b['sources']],
+                          'basis': 'Проверено по источнику и запросу.', 'decision': 'ok'} for b in payload['paragraphs']],
+            'uncovered': list(uncovered), 'direct_quote': {'id': 0, 'text': ''}}
 
 
 class ScriptedModel:
@@ -46,11 +47,12 @@ class ScriptedModel:
         self.calls.append((system, payload))
         reply = next(self.replies)
         if system == CHECK:
-            payload = {**payload, 'blocks': [{'id': p['id'], **self.draft[p['id'] - 1]} for p in payload['paragraphs']]}
+            payload = {**payload, 'paragraphs': [{**p, 'kind': self.draft[p['id'] - 1]['kind']}
+                                                  for p in payload['paragraphs']]}
         value = reply(payload) if callable(reply) else reply
         if system == WRITE:
             self.draft = value['blocks']
-            value = {'paragraphs': [b['text'] for b in self.draft]}
+            value = {**value, 'blocks': [{k: b[k] for k in ('text', 'refs')} for b in self.draft]}
         return json.dumps(value, ensure_ascii=False)
 
 
@@ -81,12 +83,12 @@ class DialogueTests(unittest.TestCase):
             self.assertEqual(payload['dialogue'][0], 'Пломбу уже проверили')
             self.assertNotIn('У вас было 20 часов.', str(payload['evidence']))
             source = next(s for s in payload['evidence'] if s['title'] == 'Опись')
-            return {'blocks': [block('Хранение длится 12 часов.', source['id']),
-                               block('Если прошло 13 часов, срок превышен на час.', source['id'], kind='inference')]}
+            return draft(block('Хранение длится 12 часов.', source['id']),
+                         block('Если прошло 13 часов, срок превышен на час.', source['id'], kind='inference'))
 
-        model = ScriptedModel([plan(lookup('хранение', scope='attached'), related=True), write, audit])
+        model = ScriptedModel([write, audit])
         turn = self.ask(model, 'Храним уже 13 часов. Срок прошёл?', history, [key])
-        self.assertEqual([system for system, _ in model.calls], [PLAN, WRITE, CHECK])
+        self.assertEqual([system for system, _ in model.calls], [WRITE, CHECK])
         self.assertIn('**Вывод.**', turn['result']['text'])
         self.assertEqual(turn['stats']['stages']['context']['turns'], 1)
         self.assertEqual(turn['stats']['stages']['verification']['accepted'], 2)
@@ -96,24 +98,19 @@ class DialogueTests(unittest.TestCase):
 
         def write(payload):
             ref = payload['evidence'][0]['id']
-            return {'blocks': [block('Носитель хранится в ячейке Ольха.', ref),
-                               block('Ночью звоните координатору.', ref)]}
+            return draft(block('Носитель хранится в ячейке Ольха.', ref), block('Ночью звоните координатору.', ref))
 
         def review(payload):
             data = audit(payload, uncovered=['Контакт для звонка ночью'])
-            data['verdicts'][1].update(support=False, reason='unsupported')
+            data['verdicts'][1].update(decision='unsupported')
             return data
 
-        def write_partial(payload):
-            return {'blocks': [block('Носитель хранится в ячейке Ольха.', payload['evidence'][0]['id']),
-                               block('Контакт для звонка ночью в найденных материалах не указан.', kind='gap')]}
-
-        model = ScriptedModel([plan(lookup('носитель', scope='attached')), write, review, write_partial, audit])
+        model = ScriptedModel([write, review])
         turn = self.ask(model, 'Где хранится носитель и кому звонить ночью?', selected=[key])
         self.assertEqual(turn['result']['kind'], 'partial')
         self.assertIn('Ольха', turn['result']['text'])
         self.assertNotIn('звоните координатору', turn['result']['text'])
-        self.assertEqual(turn['stats']['stages']['verification']['calls'], 2)
+        self.assertEqual(turn['stats']['stages']['verification']['calls'], 1)
 
     def test_no_model_never_substitutes_a_document_extract(self):
         turn = self.ask(None, 'Как подключить VPN?')
@@ -129,20 +126,50 @@ class DialogueTests(unittest.TestCase):
         self.assertEqual(turn['stats']['stages']['search']['status'], 'error')
         self.assertEqual(model.calls, [])
 
-    def test_review_can_request_an_additional_read_before_publication(self):
+    def test_draft_can_request_one_additional_read_before_publication(self):
         key = self.private('alice', 'Опись', 'Носитель хранится в ячейке Ольха.')
-        first = {'blocks': [block('Пока нет подтверждения места хранения.', kind='gap')]}
-        second = lookup('место хранения', scope='attached')
+        followup = lookup('место хранения', scope='attached')
 
         def write(payload):
-            self.assertEqual(len(payload['lookups']), 2)
-            return {'blocks': [block('Носитель хранится в ячейке Ольха.', payload['evidence'][0]['id'])]}
+            self.assertFalse(payload['can_search'])
+            return draft(block('Носитель хранится в ячейке Ольха.', payload['evidence'][0]['id']))
 
-        model = ScriptedModel([plan(lookup('носитель', scope='library')), first,
-                               lambda p: audit(p, ['Место хранения'], [second]), write, audit])
+        model = ScriptedModel([draft(action='search', tools=[followup]), write, audit])
         turn = self.ask(model, 'Где хранится носитель?', selected=[key])
         self.assertEqual(turn['result']['kind'], 'answer')
         self.assertEqual(turn['stats']['stages']['search']['lookups'], 2)
+        self.assertEqual(turn['stats']['attempts'], 3)
+
+    def test_invented_or_unbound_proof_cannot_publish_block(self):
+        evidence = {'id': 12, 'text': 'Уведомление отправляет координатор.'}
+        blocks = [{'id': 1, 'kind': 'requirement', 'text': evidence['text'], 'sources': [evidence]}]
+        for quote in ({'id': 12, 'text': 'Уведомление отправляет склад.'}, {'id': 33, 'text': evidence['text']}):
+            verdicts = audit({'paragraphs': blocks})
+            verdicts['verdicts'][0]['quotes'] = [quote]
+            accepted, rejected = review_blocks(verdicts, blocks)
+            self.assertEqual(accepted, [])
+            self.assertEqual(rejected, ['invalid_proof'])
+
+    def test_only_literal_direct_quote_from_draft_source_is_publishable(self):
+        key = self.private('alice', 'Опись', 'Носитель хранится в ячейке Ольха.')
+
+        def write(payload):
+            return draft(block('Позвоните координатору.', payload['evidence'][0]['id']))
+
+        for selected in ('Носитель хранится в ячейке Ольха.', 'Носитель хранится в ячейке Клён.'):
+            def review(payload):
+                verdicts = audit(payload)
+                verdicts['verdicts'][0]['decision'] = 'unsupported'
+                verdicts['direct_quote'] = {'id': payload['paragraphs'][0]['sources'][0]['id'], 'text': selected}
+                return verdicts
+
+            turn = self.ask(ScriptedModel([write, review]), 'Где хранится носитель?', selected=[key])
+            if 'Ольха' in selected:
+                self.assertEqual(turn['result']['delivery'], 'verified_quote')
+                self.assertEqual(turn['result']['text'], selected)
+            else:
+                self.assertEqual(turn['result']['kind'], 'missing')
+                self.assertFalse(turn['result']['sources'])
 
     def test_refs_numbers_and_unsupported_source_free_blocks_are_rejected(self):
         rows = self.workspace.active('ib', 'alice')
@@ -164,26 +191,30 @@ class DialogueTests(unittest.TestCase):
 
     def test_duplicate_or_missing_review_cannot_publish_block(self):
         blocks = [{'id': 1, 'text': 'а'}, {'id': 2, 'text': 'б'}]
-        verdict = {'id': 1, 'basis': 'Проверено по источнику и запросу.', 'support': True, 'relevant': True, 'reason': 'ok'}
+        verdict = {'id': 1, 'basis': 'Проверено по источнику и запросу.', 'decision': 'ok'}
         accepted, rejected = review_blocks({'verdicts': [verdict, verdict]}, blocks)
         self.assertEqual(accepted, [])
-        self.assertEqual([r['reason'] for r in rejected], ['missing_verdict', 'missing_verdict'])
+        self.assertEqual(rejected, ['missing_verdict', 'missing_verdict'])
 
     def test_stale_history_is_not_given_to_the_model(self):
         history = [{'question': 'What is private?', 'result': {'kind': 'answer', 'text': 'hidden',
                     'sources': [{'ref': 'removed@1#first'}]}}]
         self.assertEqual(dialogue_context(history, {}), ([], []))
 
-    def test_social_answer_does_not_run_search(self):
-        model = ScriptedModel([plan(intent='social'), {'blocks': [block('Здравствуйте!', kind='explanation')]}, audit])
+    def test_social_and_outside_do_not_need_a_model_verification_call(self):
+        model = ScriptedModel([draft(action='social'), draft(action='outside')])
         turn = self.ask(model, 'Здравствуйте')
         self.assertEqual(turn['result']['kind'], 'conversation')
-        self.assertEqual(turn['stats']['stages']['search']['status'], 'skipped')
+        self.assertEqual(turn['stats']['attempts'], 1)
+        other = self.ask(model, 'Порекомендуй рецепт торта')
+        self.assertEqual(other['result']['kind'], 'refused')
+        self.assertEqual(other['stats']['attempts'], 1)
+        self.assertFalse(other['result']['sources'])
 
     def test_catalogue_reads_visible_titles_only(self):
         self.private('bob', 'Закрытый раздел Барс', 'Это чужой файл.')
         self.private('alice', 'Личное дежурство', 'Доступ к дежурству.')
-        model = ScriptedModel([plan(lookup('Личное дежурство', kind='catalog'))])
+        model = ScriptedModel([draft(action='catalog', tools=[lookup('Личное дежурство', kind='catalog')])])
         turn = self.ask(model, 'Какие есть документы?')
         self.assertEqual(turn['result']['kind'], 'catalog')
         self.assertNotIn('Барс', turn['result']['text'])
