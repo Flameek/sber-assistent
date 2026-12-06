@@ -146,7 +146,7 @@ def main():
     cli.add_argument('--guard-only', action='store_true', help='Repeat the short grounding regression subset.')
     cli.add_argument('--search', action='store_true', help='Exercise import and extractive search without a model.')
     cli.add_argument('--model')
-    cli.add_argument('--ui', metavar='URL', help='Check a running Streamlit health endpoint as part of the run.')
+    cli.add_argument('--ui', metavar='URL', help='Check a running web health endpoint as part of the run.')
     cli.add_argument('--out', type=Path, default=ROOT / '.local/defense.json')
     args = cli.parse_args()
     config = ModelConfig.from_env()
@@ -166,16 +166,16 @@ def main():
         result = run(config.model, ws, doc_keys, args.search, guard_only=args.guard_only)
     if args.ui:
         try:
-            with build_opener(ProxyHandler({})).open(args.ui.rstrip('/')+'/_stcore/health', timeout=5) as response:
-                result['streamlit_health'] = response.read(32).strip() == b'ok'
+            with build_opener(ProxyHandler({})).open(args.ui.rstrip('/')+'/health', timeout=5) as response:
+                result['web_health'] = response.read(32).strip() == b'ok'
         except (OSError, URLError):
-            result['streamlit_health'] = False
+            result['web_health'] = False
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(result, indent=2, ensure_ascii=False)+'\n', encoding='utf-8')
     print(json.dumps({k: v for k, v in result.items() if k != 'turns'}, ensure_ascii=False))
     for case in result['turns']:
         print(case['case'], case['got'], 'PASS' if case['pass'] else 'FAIL')
-    return 0 if all(result['acl'].values()) and result.get('streamlit_health', True) and result['passed'] == result['total'] else 1
+    return 0 if all(result['acl'].values()) and result.get('web_health', True) and result['passed'] == result['total'] else 1
 
 
 if __name__ == '__main__':

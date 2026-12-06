@@ -1,4 +1,4 @@
-# Optional presentation: host Streamlit + host Ollama + container Elasticsearch.
+# Optional presentation: host web app + host Ollama + container Elasticsearch.
 # Only localhost is published. The default compose.yaml remains unchanged.
 services:
   elastic:

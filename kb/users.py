@@ -55,6 +55,9 @@ class Users:
         actual = self.password_hash(password, salt)
         if not user or not hmac.compare_digest(actual, expected):
             return None
+        return self.open_session(username)
+
+    def open_session(self, username):
         token = secrets.token_urlsafe(32)
         digest = hashlib.sha256(token.encode()).hexdigest()
         with self.db() as db:
@@ -76,6 +79,21 @@ class Users:
             return
         with self.db() as db:
             db.execute('DELETE FROM sessions WHERE token=?', (hashlib.sha256(token.encode()).hexdigest(),))
+
+
+    def directory(self):
+        with self.db() as db:
+            return [{'username': username, 'profile': profile}
+                    for username, profile in db.execute('SELECT username, profile FROM users ORDER BY username')]
+
+    def change_profile(self, username, profile):
+        if profile not in PROFILES:
+            raise ValueError('Неизвестная роль')
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if not db.execute('UPDATE users SET profile=? WHERE username=?', (profile, username)).rowcount:
+                raise ValueError('Пользователь не найден')
+            db.execute('DELETE FROM sessions WHERE username=?', (username,))
 
 
 if __name__ == '__main__':

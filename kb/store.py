@@ -188,19 +188,25 @@ class Store:
             db.execute('DELETE FROM proposed_files WHERE n=?', (n,))
 
     def upload_private(self, owner, role, doc, filename, content):
-        if not 0 < len(content) <= 5 * 1024 * 1024:
-            raise ValueError('Размер файла должен быть от 1 байта до 5 МиБ')
+        return self.upload_private_batch(owner, role, [(doc, filename, content)])[0]
+
+    def upload_private_batch(self, owner, role, files):
         if not owner or role not in ROLES:
             raise PermissionError('Войдите в свою учётную запись')
-        identifier = 'personal-' + uuid4().hex
-        doc = validate({**doc, 'id': identifier, 'roles': [role], 'version': 1})
+        if not 1 <= len(files) <= 4 or any(not 0 < len(content) <= 5 * 1024 * 1024 for _, _, content in files):
+            raise ValueError('Можно загрузить до четырёх файлов размером не более 5 МиБ каждый')
+        items = []
+        for doc, filename, content in files:
+            identifier = 'personal-' + uuid4().hex
+            clean = validate({**doc, 'id': identifier, 'roles': [role], 'version': 1})
+            items.append((identifier, owner, json.dumps(clean, ensure_ascii=False), Path(filename).name, content))
         with self.db() as db:
             db.execute('BEGIN IMMEDIATE')
-            if db.execute('SELECT COUNT(*) FROM private_docs WHERE owner=?', (owner,)).fetchone()[0] >= 10:
+            count = db.execute('SELECT COUNT(*) FROM private_docs WHERE owner=?', (owner,)).fetchone()[0]
+            if count + len(items) > 10:
                 raise ValueError('Можно хранить до десяти личных документов')
-            db.execute('INSERT INTO private_docs VALUES (?,?,?,?,?)',
-                       (identifier, owner, json.dumps(doc, ensure_ascii=False), Path(filename).name, content))
-        return identifier
+            db.executemany('INSERT INTO private_docs VALUES (?,?,?,?,?)', items)
+        return [item[0] for item in items]
 
     def private(self, owner):
         if not owner:
@@ -253,3 +259,69 @@ class Store:
                        (identifier, owner, scope, json.dumps(data, ensure_ascii=False)))
             db.execute('DELETE FROM conversations WHERE owner=? AND id NOT IN '
                        '(SELECT id FROM conversations WHERE owner=? ORDER BY rowid DESC LIMIT 25)', (owner, owner))
+
+
+    def chat_list(self, owner, role):
+        with self.db() as db:
+            rows = db.execute(
+                """SELECT id,body FROM conversations WHERE owner=? AND scope=?
+                   ORDER BY json_extract(body, '$.updated_at') DESC, rowid DESC LIMIT 100""",
+                (owner, 'chat:' + role)).fetchall()
+        return [(identifier, json.loads(body)) for identifier, body in rows]
+
+    def migrate_chats(self, owner, role, revision):
+        """Import legacy chats only from the user's current, authorized snapshot."""
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            for identifier, scope, raw in db.execute(
+                    "SELECT id,scope,body FROM conversations WHERE owner=? AND scope LIKE '[%'", (owner,)).fetchall():
+                try:
+                    parts, body = json.loads(scope), json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(parts, list) or len(parts) != 6 or parts[0] != role or parts[3] != revision:
+                    continue
+                messages = body.get('messages', [])
+                data = {'title': (messages[0]['question'][:80] if messages else 'Новый диалог'),
+                        'updated_at': now(), 'messages': messages, 'selected': body.get('selected', []), 'rev': 0}
+                db.execute('UPDATE conversations SET scope=?,body=? WHERE id=? AND owner=?',
+                           ('chat:' + role, json.dumps(data, ensure_ascii=False), identifier, owner))
+
+    def chat_read(self, owner, role, identifier):
+        with self.db() as db:
+            row = db.execute('SELECT body FROM conversations WHERE id=? AND owner=? AND scope=?',
+                             (identifier, owner, 'chat:' + role)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def chat_create(self, owner, role):
+        identifier = uuid4().hex
+        body = {'title': 'Новый диалог', 'updated_at': now(), 'messages': [], 'selected': [], 'rev': 0}
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            count = db.execute('SELECT COUNT(*) FROM conversations WHERE owner=? AND scope=?',
+                               (owner, 'chat:' + role)).fetchone()[0]
+            if count >= 100:
+                raise ValueError('Достигнут лимит в 100 диалогов. Удалите один из старых диалогов.')
+            db.execute('INSERT INTO conversations VALUES (?,?,?,?)',
+                       (identifier, owner, 'chat:' + role, json.dumps(body, ensure_ascii=False)))
+        return identifier, body
+
+    def chat_update(self, owner, role, identifier, expected, changes):
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            key = (identifier, owner, 'chat:' + role)
+            row = db.execute('SELECT body FROM conversations WHERE id=? AND owner=? AND scope=?', key).fetchone()
+            if not row:
+                return None
+            body = json.loads(row[0])
+            if body['rev'] != expected:
+                return None
+            body.update(changes, updated_at=now(), rev=expected + 1)
+            db.execute('UPDATE conversations SET body=? WHERE id=? AND owner=? AND scope=?',
+                       (json.dumps(body, ensure_ascii=False), *key))
+        return body
+
+    def chat_delete(self, owner, role, identifier):
+        with self.db() as db:
+            return db.execute('DELETE FROM conversations WHERE id=? AND owner=? AND scope=?',
+                              (identifier, owner, 'chat:' + role)).rowcount == 1

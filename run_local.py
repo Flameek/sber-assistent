@@ -1,4 +1,4 @@
-"""Cross-platform local launch; demo profiles must be explicitly requested."""
+"""Start the knowledge workspace on the local interface."""
 import argparse
 import os
 from pathlib import Path
@@ -7,14 +7,14 @@ import sys
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument('--demo', action='store_true', help='Показать переключатель учебных профилей')
+    parser.add_argument('--demo', action='store_true', help='Показать учебные профили')
     parser.add_argument('--port', type=int, default=8501)
     args = parser.parse_args()
     root = Path(__file__).resolve().parent
     env = os.environ.copy()
     if args.demo:
-        env['KB_DEMO_MODE'] = 'true'
+        env.update(KB_DEMO_MODE='true')
+        env.setdefault('KB_DB', str(root / '.local' / 'demo-handbook.sqlite'))
     raise SystemExit(subprocess.call([
-        sys.executable, '-m', 'streamlit', 'run', str(root / 'app.py'),
-        '--server.address=127.0.0.1', f'--server.port={args.port}', '--browser.gatherUsageStats=false',
+        sys.executable, '-m', 'uvicorn', 'app:app', '--host', '127.0.0.1', '--port', str(args.port),
     ], cwd=root, env=env))

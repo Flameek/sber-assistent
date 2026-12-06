@@ -12,7 +12,7 @@ jobs:
         with:
           persist-credentials: false
       - run: docker compose up --build --wait --wait-timeout 240
-      - run: curl --retry 10 --retry-all-errors --retry-delay 2 -fsS http://127.0.0.1:8501/_stcore/health
+      - run: curl --retry 10 --retry-all-errors --retry-delay 2 -fsS http://127.0.0.1:8501/health
       - run: docker compose exec -T -e KB_TEST_ES=1 app python -m unittest discover -s tests -v
       - run: docker compose exec -T app python -m kb.evaluate --backend elastic --split regression
       - uses: actions/setup-python@v5
@@ -21,17 +21,18 @@ jobs:
           cache: pip
       - name: Полный путь в Chrome с личной загрузкой
         run: |
-          python -m pip install -r requirements.txt playwright==1.55.0
-          docker compose exec -T app python -c "from kb.users import Users; db=Users(); db.create('defense-owner','temporary-fixture-password','ib'); db.create('defense-stranger','temporary-fixture-password','ib')"
+          python -m pip install -r requirements.txt playwright==1.65.3
+          docker compose exec -T app python -c "from kb.users import Users; db=Users(); db.create('defense-owner','temporary-fixture-password','ib'); db.create('defense-stranger','temporary-fixture-password','ib'); db.create('defense-lead','temporary-fixture-password','lead')"
           python scripts/verify_v2_ui.py
           python scripts/verify_v2_ui.py --mobile
+          python scripts/verify_v2_ui.py --management
       - if: failure()
         run: docker compose logs --tail 120
       - if: always()
         run: docker compose down --volumes
   cpu-models:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:

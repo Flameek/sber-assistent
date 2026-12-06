@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="ru" data-theme="system">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Ассистент ИБ</title>
+  <link rel="stylesheet" href="/assets/style.css">
+  <script type="module" src="/assets/app.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">К содержанию</a>
+  <section id="sign-in" class="sign-in" hidden>
+    <div class="login-panel">
+      <div class="brand-mark" data-icon="shield" aria-hidden="true"></div>
+      <h1>Ассистент ИБ</h1>
+      <p class="muted">Войдите, чтобы работать с базой знаний и своими документами.</p>
+      <form id="login">
+        <label>Логин<input name="username" autocomplete="username" required maxlength="48"></label>
+        <label>Пароль<input name="password" type="password" autocomplete="current-password" required maxlength="256"></label>
+        <button class="primary" type="submit">Войти</button>
+      </form>
+      <form id="demo-login" hidden>
+        <label>Учебная роль<select name="profile"></select></label>
+        <button class="primary" type="submit">Открыть демонстрацию</button>
+      </form>
+      <p id="login-error" class="error" role="alert"></p>
+    </div>
+  </section>
+  <div id="shell" class="shell" hidden>
+    <button id="nav-scrim" class="nav-scrim" aria-label="Закрыть боковую панель" hidden></button>
+    <aside id="sidebar" class="sidebar" aria-label="Навигация">
+      <div class="identity"><span class="brand-mark" data-icon="shield" aria-hidden="true"></span><span>Ассистент ИБ</span></div>
+      <button id="new-chat" class="new-chat"><span data-icon="plus" aria-hidden="true"></span>Новый диалог</button>
+      <div class="history-heading"><h2>Диалоги</h2><button id="chat-options" class="icon" title="Действия с диалогом" aria-label="Действия с диалогом" data-icon="more" hidden></button></div>
+      <nav id="threads" class="threads" aria-label="История диалогов"></nav>
+      <nav class="sections" aria-label="Разделы">
+        <button data-panel="chat"><span data-icon="more" aria-hidden="true"></span>Чат</button>
+        <button data-panel="documents"><span data-icon="files" aria-hidden="true"></span>Документы</button>
+        <button data-panel="reviews" data-lead hidden><span data-icon="check" aria-hidden="true"></span>Согласования</button>
+        <button data-panel="users" data-lead hidden><span data-icon="users" aria-hidden="true"></span>Пользователи</button>
+        <button data-panel="technical"><span data-icon="settings" aria-hidden="true"></span>Технический раздел</button>
+      </nav>
+      <div class="account">
+        <div><strong id="account-name"></strong><small id="account-role"></small></div>
+        <button id="logout" class="icon" data-icon="logout" title="Выйти" aria-label="Выйти"></button>
+      </div>
+    </aside>
+    <main id="main" class="main" tabindex="-1">
+      <header class="topbar">
+        <button id="toggle-nav" class="icon" data-icon="menu" aria-label="Открыть боковую панель" aria-controls="sidebar" aria-expanded="false"></button>
+        <strong id="page-title">Ассистент ИБ</strong>
+        <button id="theme" class="icon" data-icon="theme" title="Переключить тему" aria-label="Включить тёмную тему"></button>
+      </header>
+      <section id="chat-view" class="chat-view" aria-label="Диалог">
+        <div id="feed" class="feed" tabindex="0" aria-label="Сообщения">
+          <div id="conversation" class="conversation"></div>
+        </div>
+        <div class="composer-area">
+          <form id="composer" class="composer">
+            <div id="attachments" class="attachments" aria-label="Документы в диалоге" hidden></div>
+            <label class="sr-only" for="question">Сообщение ассистенту</label>
+            <textarea id="question" name="question" rows="2" maxlength="2000" placeholder="Напишите сообщение"></textarea>
+            <div class="compose-actions">
+              <input id="chat-files" type="file" accept=".pdf,.docx,.txt,.md,.json" multiple hidden>
+              <button id="attach" type="button" class="attach"><span data-icon="clip" aria-hidden="true"></span>Прикрепить</button>
+              <button id="send" class="send primary" type="submit" data-icon="arrow" title="Отправить" aria-label="Отправить"></button>
+            </div>
+          </form>
+          <div class="composer-meta"><span id="compose-state" role="status" aria-live="polite"></span><span>Enter — отправить · Shift+Enter — новая строка</span></div>
+        </div>
+      </section>
+      <section id="management" class="management" aria-label="Управление" hidden></section>
+    </main>
+  </div>
+  <dialog id="source-dialog" class="source-dialog" aria-labelledby="source-title">
+    <div class="dialog-frame">
+      <header class="dialog-top">
+        <div><p class="muted" id="source-location">Источник</p><h2 id="source-title">Источник</h2></div>
+        <button class="icon" data-close="source-dialog" data-icon="close" title="Закрыть" aria-label="Закрыть"></button>
+      </header>
+      <div id="source-body"></div>
+    </div>
+  </dialog>
+  <dialog id="action-dialog" aria-labelledby="action-title">
+    <div class="dialog-frame">
+      <header class="dialog-top"><h2 id="action-title"></h2><button class="icon" data-close="action-dialog" data-icon="close" title="Закрыть" aria-label="Закрыть"></button></header>
+      <div id="action-body"></div>
+    </div>
+  </dialog>
+  <div id="notice" class="notice" role="status" hidden></div>
+  <noscript>Для работы в чате включите JavaScript.</noscript>
+</body>
+</html>

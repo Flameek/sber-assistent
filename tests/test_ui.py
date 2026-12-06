@@ -1,77 +1,129 @@
-import os
+"""Public HTTP entry points and account boundaries."""
+import json
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from streamlit.proto.Common_pb2 import FileURLs
-from streamlit.proto.WidgetStates_pb2 import WidgetStates
-from streamlit.runtime.uploaded_file_manager import UploadedFile, UploadedFileRec
-from streamlit.testing.v1 import AppTest
-from kb.corpus import ROOT
+from fastapi.testclient import TestClient
+
+from app import create_app
+from kb.backend import Local
+from kb.chat import CHECK, PLAN
+from kb.llm import ModelConfig
 from kb.store import Store
 from kb.users import Users
-from tests.test_workspace import EvidenceModel
+
+
+class FixtureModel:
+    config = ModelConfig(model='fixture')
+
+    def complete(self, messages, schema=None):
+        system = messages[0]['content']
+        payload = json.loads(messages[-1]['content'])
+        if system == CHECK:
+            return '{"accept":true}'
+        if system == PLAN:
+            return json.dumps({'action': 'search', 'goal': 'fact', 'scope': 'attachments' if payload['attachments'] else 'library',
+                               'message': '', 'queries': [payload['question']]})
+        source = payload['evidence'][0]
+        return json.dumps({'status': 'answer', 'blocks': [{'text': source['text'], 'ids': [source['id']]}]})
 
 
 class AppTests(unittest.TestCase):
-    def test_question_source_and_role_switch_clear_history(self):
-        fake = EvidenceModel()
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, KB_BACKEND='local', KB_DEMO_MODE='true', KB_DB=str(Path(tmp)/'db')):
-            with patch('kb.llm.ModelClient.complete', side_effect=fake.complete):
-                app = AppTest.from_file(str(ROOT/'app.py')).run()
-                self.assertFalse(app.exception)
-                app.sidebar.selectbox[0].select('ib').run()
-                app.chat_input[0].set_value('Как классифицировать инцидент по влиянию?').run()
-                self.assertFalse(app.exception)
-                self.assertTrue(any('УЧ-ИБ-7' in t.value or 'Категория' in t.value for t in app.text))
-                next(b for b in app.button if b.label == 'Обсудить документ').click().run()
-                self.assertIn('triage@1', app.multiselect[0].value)
-                next(b for b in app.button if b.label == 'Открыть раздел инструкции').click().run()
-                self.assertIn('triage@1#classify', app.query_params['source'])
-                app.sidebar.selectbox[0].select('support').run()
-                self.assertFalse(app.exception)
-                self.assertFalse(any('УЧ-ИБ-7' in t.value for t in app.text))
-                self.assertTrue(any('Раздел недоступен' in t.value for t in app.info))
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.store = Store(Path(directory.name) / 'app.sqlite', extended=True)
+        self.users = Users(self.store.path)
+        self.password = 'temporary-web-password'
+        for username, role in (('alice', 'ib'), ('bob', 'ib'), ('operator', 'lead')):
+            self.users.create(username, self.password, role)
+        self.app = create_app(self.store, Local(), FixtureModel())
+        self.client = TestClient(self.app, headers={'X-KB-Client': 'web'})
+        self.client.__enter__()
+        self.addCleanup(self.client.__exit__, None, None, None)
 
-    def test_chat_attachment_keeps_thread_and_scopes_next_question(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(
-                os.environ, KB_BACKEND='local', KB_DEMO_MODE='false', KB_DB=str(Path(tmp)/'db')):
-            users = Users()
-            users.create('attachment-owner', 'test-attachment-password', 'ib')
-            app = AppTest.from_file(str(ROOT/'app.py'))
-            app.session_state['auth_token'] = users.login('attachment-owner', 'test-attachment-password')
-            app.run()
-            next(r for r in app.sidebar.radio if r.label == 'Режим ответа').set_value('Поиск по инструкциям').run()
-            def send(text, file=None):
-                widget = app.chat_input[0]
-                self.assertTrue(widget.proto.accept_file)
-                state = WidgetStates()
-                trigger = state.widgets.add(id=widget.id).chat_input_value
-                trigger.data = text
-                if file:
-                    trigger.file_uploader_state.uploaded_file_info.add(file_id=file.file_id, name=file.name)
-                with patch('streamlit.elements.widgets.chat._pop_upload_files',
-                           side_effect=lambda value: [file] if value and value.uploaded_file_info else []):
-                    app._run(state)
+    def login(self, username):
+        response = self.client.post('/api/login', json={'username': username, 'password': self.password})
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('HttpOnly', response.headers['Set-Cookie'])
 
-            send('Здравствуйте!')
-            self.assertTrue(any(t.value == 'Здравствуйте!' for t in app.text))
-            upload = UploadedFile(UploadedFileRec('fixture', 'taiga.txt', 'text/plain',
-                                  'Папка модуля Тайга хранится в шкафу Клён. Её выдаёт дежурный техник.'.encode()), FileURLs())
-            send('Где хранится папка модуля Тайга?', upload)
-            self.assertFalse(app.exception)
-            self.assertTrue(any(t.value == 'Здравствуйте!' for t in app.text))
-            self.assertTrue(any('шкафу Клён' in t.value for t in app.text))
-            self.assertTrue(app.multiselect[0].value[0].startswith('personal-'))
-            self.assertEqual(len(Store().private('attachment-owner')), 1)
-            send('А кто её выдаёт?')
-            self.assertFalse(app.exception)
-            self.assertTrue(any('дежурный техник' in t.value for t in app.chat_message[-1].text))
+    def test_auth_csrf_and_role_gates(self):
+        self.assertEqual(self.client.get('/api/chats').status_code, 401)
+        self.assertEqual(self.client.post('/api/login', headers={'X-KB-Client': 'other'},
+                                         json={'username': 'alice', 'password': self.password}).status_code, 403)
+        self.login('alice')
+        self.assertEqual(self.client.get('/api/reviews').status_code, 403)
+        self.assertEqual(self.client.get('/api/users').status_code, 403)
+        self.login('operator')
+        self.assertEqual(self.client.get('/api/reviews').status_code, 200)
+        self.assertEqual(self.client.patch('/api/users/alice', json={'profile': 'support'}).status_code, 204)
+        self.assertEqual(self.users.directory()[0]['profile'], 'support')
 
-    def test_default_mode_requires_login(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, KB_BACKEND='local', KB_DEMO_MODE='false', KB_DB=str(Path(tmp)/'db')):
-            app = AppTest.from_file(str(ROOT/'app.py')).run()
-            self.assertFalse(app.exception)
-            self.assertEqual(app.title[0].value, 'Вход в базу знаний')
-            self.assertEqual(len(app.chat_input), 0)
+    def test_chat_lifecycle_with_progress_and_revision_guard(self):
+        self.login('alice')
+        chat = self.client.post('/api/chats').json()
+        path = '/api/chats/' + chat['id']
+        response = self.client.post(path + '/turns', json={'question': 'Как подключиться к корпоративному VPN?', 'rev': chat['rev']})
+        events = [json.loads(line) for line in response.text.splitlines()]
+        self.assertTrue(all('stage' in item for item in events[:-1]))
+        self.assertIn('vpn-connect@1#procedure', {s['ref'] for s in events[-1]['chat']['messages'][-1]['result']['sources']})
+        self.assertNotIn('stats', events[-1]['chat']['messages'][-1])
+        self.assertEqual(self.client.patch(path, json={'title': 'Старый запрос', 'rev': 0}).status_code, 409)
+        renamed = self.client.patch(path, json={'title': 'Вход в сеть', 'rev': 1}).json()
+        self.assertEqual(renamed['title'], 'Вход в сеть')
+        self.assertEqual(self.client.get('/api/technical', params={'identifier': chat['id']}).json()['recent'][0]['attempts'], 3)
+        repeated = self.client.post(path + '/turns', json={'regenerate': True, 'rev': renamed['rev']})
+        self.assertEqual(len(json.loads(repeated.text.splitlines()[-1])['chat']['messages']), 1)
+        self.login('bob')
+        self.assertEqual(self.client.delete(path).status_code, 404)
+        self.assertEqual(self.client.get(path).status_code, 404)
+        self.login('alice')
+        self.assertEqual(self.client.delete(path).status_code, 204)
+        self.assertEqual(self.client.get(path).status_code, 404)
+
+    def test_batch_attachments_original_and_revoked_history(self):
+        self.login('alice')
+        raw = 'Маяк Саян хранится в шкафу Кедр.'.encode()
+        files = [('files', ('Маяк.txt', raw)), ('files', ('Реестр.md', '# Окно\n\nЖурнал находится у смены.'.encode()))]
+        uploaded = self.client.post('/api/documents/private', files=files)
+        self.assertEqual(uploaded.status_code, 201)
+        first, second = uploaded.json()
+        self.assertEqual(self.client.get('/api/sources/download', params={'ref': first['ref']}).content, raw)
+        chat = self.client.post('/api/chats').json()
+        path = '/api/chats/' + chat['id']
+        selection = [first['key'], second['key']]
+        patched = self.client.patch(path, json={'rev': chat['rev'], 'selected': selection}).json()
+        self.assertEqual(patched['selected'], selection)
+        reply = self.client.post(path + '/turns', json={'question': 'Где хранится маяк Саян?', 'rev': patched['rev'],
+                                                       'selected': selection})
+        self.assertIn('шкафу Кедр', json.loads(reply.text.splitlines()[-1])['chat']['messages'][0]['result']['text'])
+        self.assertEqual(self.client.delete('/api/documents/private/' + first['key'].split('@')[0]).status_code, 204)
+        redacted = self.client.get(path).json()['messages'][0]
+        self.assertTrue(redacted['unavailable'])
+        self.assertNotIn('Кедр', redacted['result']['text'])
+        self.login('bob')
+        self.assertEqual(self.client.get('/api/sources', params={'ref': second['ref']}).status_code, 404)
+        self.assertEqual(self.client.get('/api/sources/download', params={'ref': second['ref']}).status_code, 404)
+        another = self.client.post('/api/chats').json()
+        self.assertEqual(self.client.patch('/api/chats/' + another['id'],
+                                          json={'rev': 0, 'selected': [second['key']]}).status_code, 404)
+
+    def test_batch_is_atomic_if_a_document_is_invalid(self):
+        self.login('alice')
+        files = [('files', ('good.txt', b'Private text.')), ('files', ('invalid.txt', b'\xff'))]
+        self.assertEqual(self.client.post('/api/documents/private', files=files).status_code, 400)
+        self.assertFalse(self.store.private('alice'))
+
+    def test_legacy_history_migration_respects_role_and_owner(self):
+        self.login('alice')
+        workspace = self.app.state.workspace
+        revision = workspace.revision('ib', 'alice')
+        scope = json.dumps(['ib', 'ИИ-ответ', None, revision, 'local', 'example'], ensure_ascii=False)
+        self.store.save_conversation('alice', scope, 'legacy', {'messages': [
+            {'question': 'Старый вопрос', 'result': {'kind': 'answer', 'text': 'Старый ответ', 'sources': []}}],
+            'selected': []})
+        self.assertEqual(self.client.get('/api/chats').json()[0]['title'], 'Старый вопрос')
+        self.login('bob')
+        self.assertEqual(self.client.get('/api/chats/legacy').status_code, 404)

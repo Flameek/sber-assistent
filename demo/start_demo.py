@@ -66,9 +66,7 @@ def main():
         print('Подготовка завершена. Сервер не запущен.', flush=True)
         return 0
     return subprocess.call([
-        sys.executable, '-m', 'streamlit', 'run', str(ROOT / 'app.py'),
-        '--server.address=127.0.0.1', f'--server.port={args.port}',
-        '--browser.gatherUsageStats=false',
+        sys.executable, '-m', 'uvicorn', 'app:app', '--host', '127.0.0.1', '--port', str(args.port),
     ], cwd=ROOT, env=env)
 
 
