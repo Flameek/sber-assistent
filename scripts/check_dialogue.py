@@ -76,8 +76,8 @@ EXTRA_CASES = (
 )
 
 
-def upload(store, owner, tag, role='ib', private_title=None):
-    title, content = FILES[tag]
+def upload(store, owner, tag, role='ib', private_title=None, *, documents=FILES):
+    title, content = documents[tag]
     name = tag + '.md'
     raw = content.encode()
     doc = import_document(name, raw, {'id': tag, 'rule': tag, 'title': private_title or title,
@@ -105,16 +105,16 @@ def seed_wrong(workspace, owner, key):
                        'sources': [row]}}
 
 
-def run(config, groups, output):
+def run(config, groups, output, documents=FILES, scenarios=CASES + EXTRA_CASES):
     owner = 'dialogue-fixture'
     with tempfile.TemporaryDirectory() as d:
         store = Store(Path(d) / 'qa.sqlite', extended=True)
         workspace = Workspace(store, Local(), search_only=True)
         assistant = ChatAssistant(workspace, ModelClient(config))
-        tags = {tag: upload(store, owner, tag) for tag in FILES}
+        tags = {tag: upload(store, owner, tag, documents=documents) for tag in documents}
         foreign = upload(store, 'another-owner', 'rota', private_title='Закрытый тестовый каталог')
         records = []
-        for journey, selection, turns in CASES + EXTRA_CASES:
+        for journey, selection, turns in scenarios:
             if groups and journey not in groups:
                 continue
             chosen = [tags[tag] for tag in selection]
@@ -165,13 +165,23 @@ def run(config, groups, output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--journey', action='append', choices=[case[0] for case in CASES + EXTRA_CASES])
+    parser.add_argument('--journey', action='append')
+    parser.add_argument('--suite', choices=('regression', 'independent', 'holdout'), default='regression')
     parser.add_argument('--out', type=Path, default=Path('.local/dialogue-quality.json'))
     args = parser.parse_args()
     config = ModelConfig.from_env()
     if config.provider != 'local':
         parser.error('Реальный прогон личных документов доступен только на локальной модели')
-    return run(config, args.journey, args.out)
+    documents, scenarios = FILES, CASES + EXTRA_CASES
+    if args.suite == 'independent':
+        from scripts.dialogue_scenarios import DOCUMENTS, SCENARIOS
+        documents, scenarios = DOCUMENTS, SCENARIOS
+    elif args.suite == 'holdout':
+        from scripts.dialogue_scenarios import HOLDOUT_DOCUMENTS, HOLDOUT_SCENARIOS
+        documents, scenarios = HOLDOUT_DOCUMENTS, HOLDOUT_SCENARIOS
+    if set(args.journey or ()) - {name for name, _, _ in scenarios}:
+        parser.error('Неизвестный сценарий для выбранного набора')
+    return run(config, args.journey, args.out, documents, scenarios)
 
 
 if __name__ == '__main__':

@@ -647,10 +647,28 @@ async function showTechnical() {
     panel.append(el('h2','Последние ответы'));
     const table = el('table');
     const head = table.createTHead().insertRow();
-    for (const title of ['Действие','Результат','Вызовы модели','Время, мс']) head.append(el('th',title));
+    for (const title of ['Действие','Результат','Вызовы модели','Время, мс','Этапы']) head.append(el('th',title));
+    const stages = {understanding:'Намерение',context:'Контекст',search:'Поиск',generation:'Генерация',verification:'Проверка'};
+    const statuses = {ok:'готово',empty:'пустой результат',skipped:'пропущен',error:'ошибка',blocked:'заблокировано',
+      unavailable:'недоступно',unavailable_attachment:'вложение недоступно',local_model_required:'нужна локальная модель'};
+    const reasons = {irrelevant:'мимо вопроса',unsupported:'источник не подтверждает',wrong_context:'не учтены условия',
+      misclassified:'неверный тип абзаца',unsafe:'проверка безопасности',redundant:'повтор',missing_verdict:'нет вердикта',
+      invalid_block:'неверная структура или ссылка',invalid_literal:'расхождение с источником'};
     for (const item of data.recent) {
       const row = table.insertRow();
       for (const value of [item.action || '—',item.delivery,item.attempts,item.ms]) row.append(el('td',String(value)));
+      const cell = row.insertCell();
+      for (const [stage, name] of Object.entries(stages)) {
+        const step = item.stages?.[stage];
+        if (!step) continue;
+        const details = [statuses[step.status], step.ms == null ? '' : `${step.ms} мс`,
+          step.turns == null ? '' : `ходов: ${step.turns}, пропущено: ${step.omitted}`,
+          step.passages == null ? '' : `поисков: ${step.lookups}, фрагментов: ${step.passages}`,
+          step.accepted == null ? '' : `принято: ${step.accepted}, отклонено: ${step.rejected}, пробелов: ${step.uncovered}`,
+          ...Object.entries(step.reasons || {}).map(([reason, count]) => `${reasons[reason] || reason}: ${count}`),
+          step.errors ? `ошибок: ${step.errors}` : ''].filter(Boolean).join(' · ');
+        cell.append(el('div', `${name} — ${details}`));
+      }
     }
     const scroll = el('div', undefined, 'table-scroll');
     scroll.append(table);

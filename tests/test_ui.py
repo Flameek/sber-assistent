@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 
 from app import create_app
 from kb.backend import Local
-from kb.chat import CHECK, PLAN
+from kb.chat_protocol import CHECK, PLAN
 from kb.llm import ModelConfig
 from kb.store import Store
 from kb.users import Users
@@ -22,14 +22,16 @@ class FixtureModel:
         system = messages[0]['content']
         payload = json.loads(messages[-1]['content'])
         if system == CHECK:
-            return json.dumps({'claims': [{'id': c['id'], 'proof': True, 'applies': True, 'note': ''} for c in payload['claims']],
-                               'missing': False})
+            return json.dumps({'verdicts': [{'id': c['id'], 'kind': 'requirement', 'refs': [payload['evidence'][0]['id']],
+                                              'basis': 'Проверено по источнику и запросу.', 'support': True, 'relevant': True, 'reason': 'ok'}
+                                             for c in payload['paragraphs']], 'uncovered': [], 'searches': []})
+
         if system == PLAN:
-            return json.dumps({'action': 'search', 'correction': False, 'message': '', 'catalog_query': '',
-                               'tasks': [{'question': payload['question'], 'queries': [],
-                                          'scope': 'auto', 'goal': 'fact', 'followup': False}]})
+            return json.dumps({'intent': 'work', 'objective': payload['current'], 'related': False, 'refer': False, 'include_library': False,
+                               'tools': [{'kind': 'search', 'query': payload['current'],
+                                          'scope': 'auto', 'mode': 'find'}]})
         source = payload['evidence'][0]
-        return json.dumps({'claims': [{'text': source['text'], 'ids': [source['id']]}], 'gap': ''})
+        return json.dumps({'paragraphs': [source['text']]})
 
 
 
@@ -76,7 +78,9 @@ class AppTests(unittest.TestCase):
         self.assertEqual(self.client.patch(path, json={'title': 'Старый запрос', 'rev': 0}).status_code, 409)
         renamed = self.client.patch(path, json={'title': 'Вход в сеть', 'rev': 1}).json()
         self.assertEqual(renamed['title'], 'Вход в сеть')
-        self.assertEqual(self.client.get('/api/technical', params={'identifier': chat['id']}).json()['recent'][0]['attempts'], 3)
+        diagnostics = self.client.get('/api/technical', params={'identifier': chat['id']}).json()['recent'][0]
+        self.assertEqual(diagnostics['attempts'], 3)
+        self.assertEqual(diagnostics['stages']['verification']['status'], 'ok')
         repeated = self.client.post(path + '/turns', json={'regenerate': True, 'rev': renamed['rev']})
         self.assertEqual(len(json.loads(repeated.text.splitlines()[-1])['chat']['messages']), 1)
         self.login('bob')
