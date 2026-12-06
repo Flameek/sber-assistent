@@ -15,7 +15,7 @@ services:
       timeout: 6s
       retries: 20
   ollama:
-    image: ollama/ollama:0.13.5
+    image: ollama/ollama:0.40.15
     environment:
       OLLAMA_CONTEXT_LENGTH: '8192'
       OLLAMA_NUM_PARALLEL: '1'

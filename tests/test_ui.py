@@ -18,16 +18,19 @@ from kb.users import Users
 class FixtureModel:
     config = ModelConfig(model='fixture')
 
-    def complete(self, messages, schema=None):
+    def complete(self, messages, schema=None, **options):
         system = messages[0]['content']
         payload = json.loads(messages[-1]['content'])
         if system == CHECK:
-            return '{"accept":true}'
+            return json.dumps({'claims': [{'id': c['id'], 'proof': True, 'applies': True, 'note': ''} for c in payload['claims']],
+                               'missing': False})
         if system == PLAN:
-            return json.dumps({'action': 'search', 'goal': 'fact', 'scope': 'attachments' if payload['attachments'] else 'library',
-                               'message': '', 'queries': [payload['question']]})
+            return json.dumps({'action': 'search', 'correction': False, 'message': '', 'catalog_query': '',
+                               'tasks': [{'question': payload['question'], 'queries': [],
+                                          'scope': 'auto', 'goal': 'fact', 'followup': False}]})
         source = payload['evidence'][0]
-        return json.dumps({'status': 'answer', 'blocks': [{'text': source['text'], 'ids': [source['id']]}]})
+        return json.dumps({'claims': [{'text': source['text'], 'ids': [source['id']]}], 'gap': ''})
+
 
 
 class AppTests(unittest.TestCase):

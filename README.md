@@ -4,14 +4,14 @@
 
 ## Запуск
 
-Нужны Python 3.12 и Ollama. Для повседневной проверки диалога используйте профиль модели, на котором проводилась приёмка.
+Нужны Python 3.12 и Ollama с поддержкой Qwen 3.5. Для замеров использовали Ollama 0.40.15.
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
-ollama pull qwen2.5:7b-instruct-q4_K_M
-export LLM_PROVIDER=local LLM_LOCAL_API=ollama LLM_MODEL=qwen2.5:7b-instruct-q4_K_M
+ollama pull qwen3.5:4b
+export LLM_PROVIDER=local LLM_LOCAL_API=ollama LLM_MODEL=qwen3.5:4b
 python -m kb.users create teacher --profile lead
 python run_local.py
 ```
@@ -26,10 +26,13 @@ python run_local.py
 python -m unittest discover -s tests -q
 python scripts/check_chat_quality.py --search --out .local/chat-search.json
 python scripts/check_chat_quality.py --out .local/chat-model.json
-python scripts/defense_check.py --out .local/defense-qwen7.json
+python scripts/defense_check.py --out .local/defense-model.json
 ```
 
 `check_chat_quality.py` без флагов проходит независимые многоходовые сценарии нового чата. В отчёте указаны решения модели, подтверждённые ссылки, резервные ответы и задержка. `--journey network` запускает отдельный сценарий, `--require-model` требует модельных ответов на все рабочие вопросы. `--search` оценивает поисковый инструмент отдельно. `defense_check.py` проверяет прежний контур выбора выдержек, импорта и ACL.
+
+Для составных вопросов, контекстных отрицаний, исправления прежнего ответа и каталога используйте `python scripts/check_dialogue.py`.
+Сценарии, сравнение моделей на RTX 3070 и известные ограничения приведены в [отчёте по многоходовому диалогу](docs/dialogue-grounding.md).
 
 Браузерную приёмку запускайте на отдельном стенде с тестовыми пользователями:
 
@@ -53,7 +56,7 @@ python scripts/verify_v2_ui.py --ai
 
 ```bash
 docker compose up --build --wait
-docker compose exec ollama ollama pull qwen2.5:1.5b
+docker compose exec ollama ollama pull qwen3.5:4b
 docker compose exec app python -m kb.users create teacher --profile ib
 docker compose exec -e KB_TEST_ES=1 app python -m unittest discover -s tests -v
 python -m kb.evaluate --split holdout

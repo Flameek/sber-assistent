@@ -116,7 +116,8 @@ def evaluate(workspace, assistant=None, journeys=()):
             else:
                 result = workspace.ask(role, question, history=history, owner=owner, selected=selection)
                 stats = {'attempts': result['model_attempts'], 'ms': result['elapsed_ms'], 'action': None}
-            history.append({'question': question, 'selected': selection, 'result': result})
+            history.append({'question': question, 'selected': selection, 'result': result,
+                            **({'situation': final.get('situation')} if assistant else {})})
             refs = {item['ref'] for item in result['sources']}
             verified = True
             for source in result['sources']:

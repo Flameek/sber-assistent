@@ -12,6 +12,8 @@ from urllib.request import Request, build_opener, HTTPRedirectHandler, HTTPSHand
 from uuid import uuid4
 
 
+DEFAULT_LOCAL_MODEL = 'qwen3.5:4b'
+
 class ModelError(RuntimeError):
     pass
 
@@ -24,21 +26,26 @@ class NoRedirect(HTTPRedirectHandler):
 @dataclass(frozen=True)
 class ModelConfig:
     provider: str = 'local'
-    model: str = 'qwen2.5:1.5b'
+    model: str = DEFAULT_LOCAL_MODEL
     base_url: str = 'http://127.0.0.1:11434/v1'
     external_enabled: bool = False
     timeout: float = 120
     local_api: str = 'openai'
+    think: bool | None = None
 
     @classmethod
     def from_env(cls):
         provider = os.getenv('LLM_PROVIDER', 'local')
         base_url = os.getenv('LLM_BASE_URL', 'http://127.0.0.1:11434/v1')
+        model = os.getenv('LLM_MODEL', 'GigaChat' if provider == 'gigachat' else DEFAULT_LOCAL_MODEL)
+        think = os.getenv('LLM_THINK')
         return cls(provider=provider,
-                   model=os.getenv('LLM_MODEL', 'GigaChat' if provider == 'gigachat' else 'qwen2.5:1.5b'),
+                   model=model,
                    base_url=base_url,
                    external_enabled=os.getenv('ALLOW_EXTERNAL_LLM', 'false').lower() == 'true',
                    timeout=float(os.getenv('LLM_TIMEOUT', '120')),
+                   think=(think.lower() == 'true' if think is not None else
+                          False if provider == 'local' and model == DEFAULT_LOCAL_MODEL else None),
                    local_api=os.getenv('LLM_LOCAL_API', 'ollama' if urlparse(base_url).port == 11434 else 'openai'))
 
 
@@ -112,13 +119,15 @@ class ModelClient:
                 raise ModelError('Некорректный ответ авторизации GigaChat.') from None
             return self._token
 
-    def complete(self, messages, schema=None):
+    def complete(self, messages, schema=None, *, max_tokens=None):
         native = self.config.provider == 'local' and self.config.local_api == 'ollama'
         body = {'model': self.config.model, 'messages': messages, 'stream': False}
         if native:
             url = self.config.base_url.rstrip('/').removesuffix('/v1') + '/api/chat'
             headers = {}
-            body.update(format=schema or 'json', options={'temperature': 0, 'num_predict': 520})
+            body.update(format=schema or 'json', options={'temperature': 0, 'num_predict': max_tokens or 520})
+            if self.config.think is not None:
+                body['think'] = self.config.think
         elif self.config.provider == 'gigachat':
             url = 'https://gigachat.devices.sberbank.ru/api/v1/chat/completions'
             headers = {'Authorization': 'Bearer ' + self.gigachat_token()}
@@ -128,7 +137,7 @@ class ModelClient:
             body['response_format'] = ({'type': 'json_schema', 'json_schema': {'name': 'kb_answer', 'strict': True, 'schema': schema}}
                                        if schema else {'type': 'json_object'})
         if not native:
-            body.update(temperature=0, max_tokens=900)
+            body.update(temperature=0, max_tokens=max_tokens or 900)
         result = self.request(url, body, headers)
         try:
             message = result['message'] if native else result['choices'][0]['message']

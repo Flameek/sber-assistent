@@ -186,7 +186,7 @@ def create_app(store=None, engine=None, model=None):
     def public_thread(account, identifier, data):
         visible = safe_thread(account, data)
         return {'id': identifier, **{k: v for k, v in visible.items() if k != 'messages'},
-                'messages': [{k: v for k, v in turn.items() if k != 'stats'} for turn in visible['messages']]}
+                'messages': [{k: v for k, v in turn.items() if k not in ('stats', 'situation')} for turn in visible['messages']]}
 
     def check_selection(account, selection):
         owner, role = keys(account)
