@@ -1,49 +1,71 @@
-# Ассистент базы знаний отдела ИБ
-Учебный проект МТУСИ, команда 2, тема 3. Все инструкции вымышлены: они не представляют регламенты или системы Сбера.
+# Ассистент базы знаний ИБ
 
-Сценарий: стажёр спрашивает, как получить доступ к учебному реестру инцидентов. Ответ должен содержать понятные шаги и ссылку на разрешённый раздел. Два профиля: стажёр ИБ и стажёр поддержки. Цель демонстрации — обычный ответ, разграничение доступа, конфликт, отсутствие ответа и обновление инструкции.
+Единый чат для рабочих процедур и документов. В учебной базе используются синтетические материалы. Поиск по разрешённым инструкциям работает внутри чата, а выбор поискового алгоритма доступен в технических сценариях оценки.
 
-## Данные
-В `data/documents.json` восемь учебных записей, в том числе устаревшая версия и два равноприоритетных противоречивых указания. В `data/questions.json` — 15 вопросов с ролями и эталонными исходами; набор `holdout` отделён от `dev`. Идентификаторы источников имеют формат `документ@версия#раздел`.
+[Главный отчёт по ml-v2 с презентацией](docs/Sber-Assistant-ML-v2-report.pdf)
 
-## Быстрый запуск на компьютере без Elasticsearch
-Нужен Python 3.12. Установка зависимостей требует интернета; после установки запросы обрабатываются локально. Этот режим подходит для репетиции, но не проверяет интеграцию с Elasticsearch.
+## Запуск
+
+Нужны Python 3.12 и Ollama с поддержкой Qwen 3.5. Для замеров использовали Ollama 0.40.15.
+
 ```bash
 python -m venv .venv
-# Linux/macOS:
 source .venv/bin/activate
-# Windows PowerShell вместо предыдущей строки:
-# .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
+ollama pull qwen3.5:4b
+export LLM_PROVIDER=local LLM_LOCAL_API=ollama LLM_MODEL=qwen3.5:4b
+python -m kb.users create teacher --profile lead
+python run_local.py
 ```
-Linux/macOS: `KB_BACKEND=local python -m streamlit run app.py --server.address 127.0.0.1 --browser.gatherUsageStats false`.
 
-PowerShell:
-```powershell
-$env:KB_BACKEND = "local"
-python -m streamlit run app.py --server.address 127.0.0.1 --browser.gatherUsageStats false
+Откройте `http://127.0.0.1:8501` и войдите под созданной учётной записью. Если Ollama запускается вручную, в отдельном терминале выполните `OLLAMA_CONTEXT_LENGTH=8192 ollama serve`. При запуске как службы задайте контекст в её окружении. После первого запроса проверьте размер контекста и размещение модели через `ollama ps`. В PowerShell активируйте окружение через `.\.venv\Scripts\Activate.ps1` и задайте переменные с помощью `$env:`.
+
+Команда `python run_local.py --demo` открывает выбор учебной роли на отдельной SQLite-базе по умолчанию. Для демонстрации используйте только синтетические данные. [Работа с чатом и документами](docs/ml-v2.md)
+
+## Проверки
+
+```bash
+python -m unittest discover -s tests -q
+python scripts/check_chat_quality.py --search --out .local/chat-search.json
+python scripts/check_chat_quality.py --out .local/chat-model.json
+python scripts/defense_check.py --out .local/defense-model.json
 ```
-Откройте http://localhost:8501. Профиль по умолчанию — стажёр поддержки. Новые документы хранятся в SQLite в `.local/`; можно задать путь переменной `KB_DB`.
 
-## Основной запуск с Elasticsearch
+`check_chat_quality.py` без флагов проходит независимые многоходовые сценарии чата. В отчёте указаны результаты, подтверждённые ссылки, показатели этапов и задержка. `--journey network` запускает отдельный сценарий, `--require-model` требует модельных ответов на все рабочие вопросы. `--search` оценивает поисковый инструмент отдельно. `defense_check.py` проверяет прежний контур выбора выдержек, импорта и ACL.
+
+Для составных вопросов, изменения обстоятельств, исправления прежнего ответа и каталога используйте `python scripts/check_dialogue.py --suite independent` и `python scripts/check_dialogue.py --suite holdout`.
+Для повседневных рабочих диалогов и сравнения поисковых методов используйте `python scripts/check_workday.py --out .local/workday.json`.
+Текущая архитектура, результаты на RTX 3070 и команды для сравнения приведены в [отчёте о стабилизации](docs/workday-stability.md).
+
+Браузерную приёмку запускайте на отдельном стенде с тестовыми пользователями:
+
+```bash
+python -m pip install playwright==1.65.3
+export KB_DB="$(mktemp -d)/chat-ui.sqlite"
+export KB_DEMO_MODE=false KB_BACKEND=local KB_SEMANTIC=0
+python -c "from kb.users import Users; db=Users(); db.create('defense-owner','temporary-fixture-password','ib'); db.create('defense-stranger','temporary-fixture-password','ib'); db.create('defense-lead','temporary-fixture-password','lead')"
+python run_local.py --port 8502 &
+export KB_DEMO_URL=http://127.0.0.1:8502
+# Для системного Chromium вместо Chrome задайте KB_CHROMIUM_EXECUTABLE=/usr/bin/chromium.
+python scripts/verify_v2_ui.py
+python scripts/verify_v2_ui.py --mobile
+python scripts/verify_v2_ui.py --management
+python scripts/verify_v2_ui.py --ai
+```
+
+Браузерный сценарий проверяет вход, загрузку двух файлов, историю, копирование и повтор ответа, открытие и скачивание источника, изоляцию между аккаунтами и смену темы. Можно сохранить снимки через `--screenshots /tmp/kb-ui`. [Архитектура и отчёт](docs/chat-architecture.md)
+
+## Elasticsearch и исходное ТЗ
+
 ```bash
 docker compose up --build --wait
-docker compose ps
-docker compose exec -e KB_TEST_ES=1 app python -m unittest -v tests.test_elastic_live
-docker compose exec app python -m kb.evaluate --backend elastic
-```
-Когда оба контейнера готовы, откройте http://localhost:8501 на том же компьютере. Порт 8501 привязан к loopback; у Elasticsearch нет опубликованного порта. После первоначальной сборки с интернетом образы можно запускать офлайн. Для завершения: `docker compose down`. Тома с базой и индексами сохранятся. Для собственного экземпляра Elasticsearch укажите `ES_URL`. При недоступности Elasticsearch приложение показывает ошибку и не переключает поиск незаметно.
-
-## Как устроен ответ
-Исходные данные — утверждённые версии в SQLite. Каждая секция становится фрагментом со ссылкой. В Elasticsearch индекс снимка зависит от содержания базы, фильтр по области и роли выполняется до выдачи; затем Python ранжирует фрагменты по TF-IDF. Для одного правила выбирается действующая инструкция с большим приоритетом. Неустранимый конфликт направляется тимлиду. Ответ извлекается из текста инструкции; приложение не вызывает LLM. При отсутствии подходящего фрагмента оно сообщает об этом.
-
-SQLite сохраняет предложения сразу, а они попадают в опубликованную базу только при подтверждении. Для повторяемого учебного показа снимки Elasticsearch не удаляются автоматически. Размер демонстрации ограничен 1000 действующих фрагментов на снимок. Переключатель профилей, включая тимлида, имитирует пользователей для локальной демонстрации и не заменяет аутентификацию. Используйте только учебные данные; перед многопользовательским развёртыванием потребуются серверная проверка личности, роли и закрытый доступ к хранилищам.
-
-## Проверки и показ
-```bash
-python -m unittest discover -v
+docker compose exec ollama ollama pull qwen3.5:4b
+docker compose exec app python -m kb.users create teacher --profile ib
+docker compose exec -e KB_TEST_ES=1 app python -m unittest discover -s tests -v
 python -m kb.evaluate --split holdout
+python -m kb.evaluate --split regression
 ```
-Проверка живого Elasticsearch пропускается без `KB_TEST_ES=1`. Сценарий показа и результаты: [docs/demo.md](docs/demo.md), [docs/quality.md](docs/quality.md).
 
-Чтобы повторить проверку на чистой машине без изменений своей базы: откройте в GitHub **Actions → Проверка демо с Elasticsearch → Run workflow**, выберите ветку и запустите. GitHub соберёт стенд, проверит 9 отложенных вопросов и пройдёт сценарий в Chrome, включая загрузку и утверждение учебной инструкции. Тест использует только временные тома запуска.
+Контейнер приложения использует FastAPI и Uvicorn. На хосте порт доступен через loopback. Elasticsearch с выключенной встроенной аутентификацией доступен только во внутренней Docker-сети. Контейнер Ollama по умолчанию рассчитан на CPU. Для замера RTX 3070 запустите Ollama на хосте. Смысловой поиск опционален через `KB_SEMANTIC=1` и `requirements-ml.txt`. [Переменные окружения](.env.example)
+
+[История предыдущей приёмки](docs/defense-report.md) · [Сравнение моделей и retrieval](docs/ml-v2-report.md)

@@ -1,0 +1,93 @@
+name: Приёмка ml-v2
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  integrated:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: docker compose up --build --wait --wait-timeout 240
+      - run: curl --retry 10 --retry-all-errors --retry-delay 2 -fsS http://127.0.0.1:8501/health
+      - run: docker compose exec -T -e KB_TEST_ES=1 app python -m unittest discover -s tests -v
+      - run: docker compose exec -T app python -m kb.evaluate --backend elastic --split regression
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: Полный путь в Chrome с личной загрузкой
+        run: |
+          python -m pip install -r requirements.txt playwright==1.65.3
+          docker compose exec -T app python -c "from kb.users import Users; db=Users(); db.create('defense-owner','temporary-fixture-password','ib'); db.create('defense-stranger','temporary-fixture-password','ib'); db.create('defense-lead','temporary-fixture-password','lead')"
+          python scripts/verify_v2_ui.py
+          python scripts/verify_v2_ui.py --mobile
+          python scripts/verify_v2_ui.py --management
+      - if: failure()
+        run: docker compose logs --tail 120
+      - if: always()
+        run: docker compose down --volumes
+  cpu-models:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {model: 'qwen2.5:1.5b', id: qwen15}
+          - {model: 'qwen2.5:3b', id: qwen3}
+          - {model: 'qwen2.5:7b-instruct-q4_K_M', id: qwen7}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - name: Запуск Ollama на CPU
+        run: >-
+          docker run -d --name acceptance-ollama -p 127.0.0.1:11434:11434
+          -e OLLAMA_CONTEXT_LENGTH=8192 -e OLLAMA_NUM_PARALLEL=1
+          -e OLLAMA_MAX_LOADED_MODELS=1 ollama/ollama:0.13.5
+      - name: Загрузка публичных весов
+        env:
+          MODEL_TAG: ${{ matrix.model }}
+        run: |
+          curl --retry 20 --retry-all-errors -fsS http://127.0.0.1:11434/api/tags
+          docker exec acceptance-ollama ollama pull "$MODEL_TAG"
+      - name: Многошаговая приёмка с реальной моделью
+        env:
+          MODEL_TAG: ${{ matrix.model }}
+          LLM_TIMEOUT: '180'
+          LLM_LOCAL_API: ollama
+          LLM_MODEL: ${{ matrix.model }}
+        run: |
+          defense=0
+          quality=0
+          python scripts/defense_check.py --model "$MODEL_TAG" --out acceptance.json || defense=$?
+          python scripts/check_chat_quality.py --out chat-quality.json || quality=$?
+          test "$defense" -eq 0 && test "$quality" -eq 0
+      - name: Опубликовать фактические ответы синтетического теста
+        if: always()
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          report = Path('acceptance.json')
+          if report.is_file():
+              for turn in json.loads(report.read_text())['turns']:
+                  print(json.dumps({k: turn[k] for k in ('case','got','pass','generation','delivery','model_attempts','ms','answer','error')}, ensure_ascii=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: acceptance-${{ matrix.id }}
+          path: |
+            acceptance.json
+            chat-quality.json
+          if-no-files-found: warn
